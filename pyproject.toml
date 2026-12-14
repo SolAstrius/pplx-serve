@@ -10,6 +10,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.46.1",
     "opentelemetry-instrumentation-starlette>=0.67b1",
     "opentelemetry-sdk>=1.46.1",
+    "pillow>=13.0.0",
     "pplx-context-mlx==0.1.2",
     "safetensors>=0.5",
     "starlette>=0.47",

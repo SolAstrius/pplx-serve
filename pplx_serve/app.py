@@ -46,6 +46,7 @@ tracer = trace.get_tracer("pplx-serve")
 DIM = 1024
 MAX_PASSAGES = int(os.environ.get("PPLX_MAX_PASSAGES", "512"))
 DOC_CACHE = int(os.environ.get("PPLX_DOC_CACHE", "4000"))
+BATCH_TOKENS = int(os.environ.get("PPLX_BATCH_TOKENS", "8192"))   # padded tokens per late-model batch
 
 
 class Models:
@@ -53,9 +54,9 @@ class Models:
         from pplx_context_mlx import load_model
         t = time.time()
         self.context = load_model(context_dir, dtype="float16")
-        sys.path.insert(0, os.path.join(late_dir, "code"))
-        from pplx_mlx.model import Encoder
-        from pplx_mlx.processor import Processor
+        # vendored copy of the late model's code (pplx_serve/pplx_mlx), which admits padded batches
+        from .pplx_mlx.model import Encoder
+        from .pplx_mlx.processor import Processor
         self.processor = Processor(late_dir)
         self.late = Encoder(late_dir, "float16", None)
         self.dirs = {"context": context_dir, "late": late_dir}
@@ -70,6 +71,49 @@ class Models:
     def _tokens(self, text: str, task: str) -> np.ndarray:
         b = self.processor(text, task)
         return np.asarray(self.late(**b)["embeddings"])[b["output_mask"]].astype(np.float32)
+
+    def _encode_docs(self, texts: list[str]) -> list[np.ndarray]:
+        """Document token vectors for many texts, in right-padded batches of similar length.
+
+        Same vectors as one call per text (tests/test_batch.py) at a fraction of the time.
+        """
+        feats = [self.processor(t, "document") for t in texts]
+        order = sorted(range(len(texts)), key=lambda i: feats[i]["input_ids"].shape[1])
+        out: list[np.ndarray | None] = [None] * len(texts)
+        i = 0
+        while i < len(order):
+            batch = [order[i]]
+            longest = feats[order[i]]["input_ids"].shape[1]
+            while i + len(batch) < len(order):
+                n = feats[order[i + len(batch)]]["input_ids"].shape[1]
+                if max(longest, n) * (len(batch) + 1) > BATCH_TOKENS:
+                    break
+                batch.append(order[i + len(batch)])
+                longest = max(longest, n)
+            i += len(batch)
+            ids = np.zeros((len(batch), longest), np.int64)
+            mask = np.zeros((len(batch), longest), np.int64)
+            pos = np.zeros((3, len(batch), longest), np.int64)
+            for r, k in enumerate(batch):
+                n = feats[k]["input_ids"].shape[1]
+                ids[r, :n] = feats[k]["input_ids"][0]
+                mask[r, :n] = 1
+                pos[:, r, :n] = feats[k]["position_ids"][:, 0, :n]
+            emb = np.asarray(self.late(input_ids=ids, attention_mask=mask, position_ids=pos)["embeddings"])
+            for r, k in enumerate(batch):
+                n = feats[k]["input_ids"].shape[1]
+                out[k] = emb[r, :n][feats[k]["output_mask"][0]].astype(np.float32)
+        return out  # type: ignore[return-value]
+
+    def _warm(self, texts: list[str]) -> int:
+        """Put every text's token vectors in the cache, encoding the missing ones in batches."""
+        missing = list(dict.fromkeys(t for t in texts if t not in self.doc_cache))
+        if missing:
+            for t, v in zip(missing, self._encode_docs(missing)):
+                self.doc_cache[t] = v
+            while len(self.doc_cache) > DOC_CACHE:
+                self.doc_cache.pop(next(iter(self.doc_cache)))
+        return len(missing)
 
     def _doc_tokens(self, text: str) -> tuple[np.ndarray, bool]:
         # A scene search reranks the same passages once per scene, so a passage's token vectors
@@ -156,6 +200,7 @@ class Models:
     def maxsim(self, query: str, passages: list[str]) -> list[float]:
         with tracer.start_as_current_span("pplx.maxsim", attributes={"pplx.passages": len(passages)}) as span:
             q = self._tokens(query, "query")
+            span.set_attribute("pplx.batched", self._warm(passages))
             scores, hits, doc_tokens = [], 0, 0
             for p in passages:
                 d, cached = self._doc_tokens(p)
