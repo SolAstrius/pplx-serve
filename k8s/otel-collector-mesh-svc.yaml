@@ -1,0 +1,17 @@
+# Mesh-reachable OTLP/HTTP for annas-mcp's otel-collector, so pplx-serve on feuerkugel
+# (10.0.2.23, AWG) sends its spans to the same collector as search-svc: one v2 search is
+# then one trace in annas_mcp.otel_traces, cluster and Mac halves joined by traceparent.
+# Same exposure model as astrnet-ops k8s/otel-collector-mesh-svc.yaml: a NodePort answers
+# on the trusted mesh interfaces, the WAN side is default-deny per port. Plain HTTP; the
+# mesh is the encryption. Endpoint: http://10.0.0.2:30419 (or 10.0.0.3:30419).
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector-mesh
+  namespace: annas-mcp
+spec:
+  type: NodePort
+  selector:
+    app: otel-collector
+  ports:
+    - { name: otlp-http, port: 4318, targetPort: 4318, nodePort: 30419, protocol: TCP }
