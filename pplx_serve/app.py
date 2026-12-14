@@ -8,7 +8,16 @@
   POST /highlight {"query": str, "passages": [str]} -> {"spans": [[[start, end, weight], ...], ...]}
                 the late-interaction alignment: for each query token its best passage token; the
                 passage tokens chosen, as character spans with the cosine that chose them (0-1).
+  POST /documents {"windows": [[chunk, ...], ...]} -> {"embeddings": [[[int x 1024] per chunk], ...], "model": str}
+                pplx-embed-v2-context-0.6b's document path: each window is one document, "[D] " + chunks
+                joined by "<|chunk_sep|>", one int8 vector per chunk (round(tanh(x) * 127)), as the bulk
+                run (pplx-embed) made the stored vectors. Windows are batched under PPLX_DOC_BATCH_TOKENS
+                padded tokens, longest first; each batch is its own turn on the model thread, so a
+                search waits for one batch at most, not for a whole book.
   GET  /health  -> {"ok": true, "models": {...}}
+
+With PPLX_INDEXER_URL set it is also an index worker for indexing-svc (worker.py).
+  GET/POST /worker  its power policy ({"enabled", "on_battery", "battery_floor"}) and state
 
 Both models are MLX ports run on the GPU, on one dedicated thread: MLX ties its GPU stream to the
 thread that created it, and one GPU gains nothing from concurrent graphs. Requests queue for that
@@ -18,6 +27,8 @@ Configuration (environment):
   PPLX_CONTEXT_DIR  directory of the MLX pplx-embed-v2-context-0.6b weights
   PPLX_LATE_DIR     directory of the MLX pplx-embed-v2-late-0.6b weights, with its code/ package
   PPLX_MAX_PASSAGES largest rerank request accepted (default 512)
+  PPLX_DOC_BATCH_TOKENS  padded tokens per /documents batch (default 16384)
+  PPLX_CONTEXT_MODEL  the name stored with document vectors (default the pinned Hub revision)
   PPLX_DOC_CACHE    passages whose late-model token vectors are kept (default 4000, ~260 MB)
   OTEL_EXPORTER_OTLP_ENDPOINT  OTLP/HTTP collector (unset: no tracing). Spans continue the caller's
                     trace (traceparent), so a search is one trace across search-svc and this server.
@@ -25,6 +36,7 @@ Configuration (environment):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -47,6 +59,9 @@ DIM = 1024
 MAX_PASSAGES = int(os.environ.get("PPLX_MAX_PASSAGES", "512"))
 DOC_CACHE = int(os.environ.get("PPLX_DOC_CACHE", "4000"))
 BATCH_TOKENS = int(os.environ.get("PPLX_BATCH_TOKENS", "8192"))   # padded tokens per late-model batch
+DOC_BATCH_TOKENS = int(os.environ.get("PPLX_DOC_BATCH_TOKENS", "16384"))   # padded tokens per /documents batch
+MAX_WINDOWS = int(os.environ.get("PPLX_MAX_WINDOWS", "256"))
+CONTEXT_MODEL = os.environ.get("PPLX_CONTEXT_MODEL", "perplexity-ai/pplx-embed-v2-context-0.6b@91073e9a1fa6")
 
 
 class Models:
@@ -67,6 +82,19 @@ class Models:
         with tracer.start_as_current_span("pplx.encode_queries", attributes={"pplx.texts": len(queries)}):
             out = self.context.encode_queries([[q] for q in queries])
             return [np.asarray(row[0]).astype(int).tolist() for row in out]
+
+    def window_lengths(self, windows: list[list[str]]) -> list[int]:
+        """Tokens of each window as the document path lays it out (prefix and separators included)."""
+        tk = self.context.tokenizer
+        prefix, marker = tk.config.document_prefix, tk.config.boundary_marker
+        enc = tk._tokenizer.encode_batch([prefix + marker.join(w) for w in windows])
+        return [len(e.ids) for e in enc]
+
+    def document_vectors(self, windows: list[list[str]]) -> list[np.ndarray]:
+        """One int8-valued (chunks, 1024) array per window; the caller sizes the batch."""
+        with tracer.start_as_current_span("pplx.encode_documents", attributes={
+                "pplx.windows": len(windows), "pplx.chunks": sum(map(len, windows))}):
+            return self.context.encode(windows, batch_size=len(windows))
 
     def _tokens(self, text: str, task: str) -> np.ndarray:
         b = self.processor(text, task)
@@ -307,6 +335,53 @@ async def highlight(request: Request) -> JSONResponse:
     return JSONResponse({"spans": spans})
 
 
+def plan_batches(lengths: list[int], max_tokens: int) -> list[list[int]]:
+    """Window indices in batches, longest first, each under `max_tokens` padded tokens
+    (pplx-embed core.plan_batches); a window longer than the budget goes alone."""
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    out, i = [], 0
+    while i < len(order):
+        take = max(1, max_tokens // max(lengths[order[i]], 1))
+        out.append(order[i:i + take])
+        i += take
+    return out
+
+
+async def documents(request: Request) -> JSONResponse:
+    body = await request.json()
+    windows = body.get("windows")
+    if (not isinstance(windows, list) or not windows
+            or not all(isinstance(w, list) and w and all(isinstance(c, str) and c.strip() for c in w) for w in windows)):
+        return _bad('"windows" must be a non-empty list of non-empty lists of non-empty strings')
+    if len(windows) > MAX_WINDOWS:
+        return _bad(f"at most {MAX_WINDOWS} windows per request")
+    t = time.time()
+    m = models()
+    lengths = await on_gpu(m.window_lengths, windows)
+    out: list[list[list[int]] | None] = [None] * len(windows)
+    for batch in plan_batches(lengths, DOC_BATCH_TOKENS):
+        vecs = await on_gpu(m.document_vectors, [windows[i] for i in batch])
+        for i, v in zip(batch, vecs, strict=True):
+            out[i] = np.asarray(v).astype(int).tolist()
+    log.info("documents windows=%d chunks=%d tokens=%d %.0fms", len(windows), sum(map(len, windows)),
+             sum(lengths), (time.time() - t) * 1000)
+    return JSONResponse({"embeddings": out, "model": CONTEXT_MODEL, "tokens": sum(lengths)})
+
+
+async def worker_status(request: Request) -> JSONResponse:
+    """GET: the index worker's power policy and what it is doing. POST {"enabled"?, "on_battery"?,
+    "battery_floor"?}: change the policy (kept in the policy file, read before every batch)."""
+    from . import worker
+    if request.method == "POST":
+        body = await request.json()
+        if not isinstance(body, dict):
+            return _bad("expected a JSON object")
+        worker.set_policy(body)
+    ok, why = worker.may_work()
+    return JSONResponse({"configured": bool(os.environ.get("PPLX_INDEXER_URL")), "policy": worker.policy(),
+                         "power": worker.power(), "may_work": ok, "why": why, **worker.STATE})
+
+
 async def health(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "models": models().dirs})
 
@@ -332,11 +407,24 @@ def _init_tracing(app: Starlette) -> None:
     log.info("tracing to %s", endpoint)
 
 
+@contextlib.asynccontextmanager
+async def lifespan(app: Starlette):
+    task = None
+    if os.environ.get("PPLX_INDEXER_URL"):
+        from . import worker
+        task = asyncio.create_task(worker.run(on_gpu, _load, plan_batches, CONTEXT_MODEL, DOC_BATCH_TOKENS))
+    yield
+    if task:
+        task.cancel()
+
+
 def create_app() -> Starlette:
-    app = Starlette(routes=[
+    app = Starlette(lifespan=lifespan, routes=[
         Route("/query", query, methods=["POST"]),
         Route("/rerank", rerank, methods=["POST"]),
         Route("/highlight", highlight, methods=["POST"]),
+        Route("/documents", documents, methods=["POST"]),
+        Route("/worker", worker_status, methods=["GET", "POST"]),
         Route("/health", health, methods=["GET"]),
     ])
     _init_tracing(app)
