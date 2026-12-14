@@ -15,6 +15,7 @@ Configuration (environment):
   PPLX_CONTEXT_DIR  directory of the MLX pplx-embed-v2-context-0.6b weights
   PPLX_LATE_DIR     directory of the MLX pplx-embed-v2-late-0.6b weights, with its code/ package
   PPLX_MAX_PASSAGES largest rerank request accepted (default 512)
+  PPLX_DOC_CACHE    passages whose late-model token vectors are kept (default 4000, ~260 MB)
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from starlette.routing import Route
 log = logging.getLogger("pplx-serve")
 DIM = 1024
 MAX_PASSAGES = int(os.environ.get("PPLX_MAX_PASSAGES", "512"))
+DOC_CACHE = int(os.environ.get("PPLX_DOC_CACHE", "4000"))
 
 
 class Models:
@@ -47,6 +49,7 @@ class Models:
         self.processor = Processor(late_dir)
         self.late = Encoder(late_dir, "float16", None)
         self.dirs = {"context": context_dir, "late": late_dir}
+        self.doc_cache: dict[str, np.ndarray] = {}
         log.info("models loaded in %.1fs", time.time() - t)
 
     def query_vectors(self, queries: list[str]) -> list[list[int]]:
@@ -57,9 +60,20 @@ class Models:
         b = self.processor(text, task)
         return np.asarray(self.late(**b)["embeddings"])[b["output_mask"]].astype(np.float32)
 
+    def _doc_tokens(self, text: str) -> np.ndarray:
+        # A scene search reranks the same passages once per scene, so a passage's token vectors
+        # are kept: about 65 KB each, DOC_CACHE of them at most, oldest dropped first.
+        hit = self.doc_cache.pop(text, None)
+        if hit is None:
+            hit = self._tokens(text, "document")
+        self.doc_cache[text] = hit
+        while len(self.doc_cache) > DOC_CACHE:
+            self.doc_cache.pop(next(iter(self.doc_cache)))
+        return hit
+
     def maxsim(self, query: str, passages: list[str]) -> list[float]:
         q = self._tokens(query, "query")
-        return [float((q @ self._tokens(p, "document").T).max(1).sum()) for p in passages]
+        return [float((q @ self._doc_tokens(p).T).max(1).sum()) for p in passages]
 
 
 MODELS: Models | None = None
