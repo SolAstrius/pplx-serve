@@ -44,3 +44,10 @@ def test_bad_requests_are_400(client, path, body):
 
 def test_health(client):
     assert client.get("/health").json() == {"ok": True, "models": {"context": "c", "late": "l"}}
+
+
+def test_highlight_one_span_list_per_passage(client, monkeypatch):
+    FakeModels.highlight = lambda self, q, ps: [[[0, 1, 0.9]] for _ in ps]
+    r = client.post("/highlight", json={"query": "q", "passages": ["ab", "cd"]})
+    assert r.status_code == 200 and r.json()["spans"] == [[[0, 1, 0.9]], [[0, 1, 0.9]]]
+    assert client.post("/highlight", json={"query": "", "passages": []}).status_code == 400

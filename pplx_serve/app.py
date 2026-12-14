@@ -5,6 +5,9 @@
                 model emits it: round(tanh(x) * 127), the quantization of the stored document vectors.
   POST /rerank  {"query": str, "passages": [str]}  -> {"scores": [float, ...]}
                 pplx-embed-v2-late-0.6b MaxSim: for each query token the best passage token, summed.
+  POST /highlight {"query": str, "passages": [str]} -> {"spans": [[[start, end, weight], ...], ...]}
+                the late-interaction alignment: for each query token its best passage token; the
+                passage tokens chosen, as character spans with the cosine that chose them (0-1).
   GET  /health  -> {"ok": true, "models": {...}}
 
 Both models are MLX ports run on the GPU, on one dedicated thread: MLX ties its GPU stream to the
@@ -76,6 +79,54 @@ class Models:
         while len(self.doc_cache) > DOC_CACHE:
             self.doc_cache.pop(next(iter(self.doc_cache)))
         return hit, cached
+
+    def _doc_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Character spans in `text` of the document tokens the late model keeps, in order."""
+        enc = self.processor.tokenizer.encode("[D] " + text, add_special_tokens=False)
+        n = len("[D] ")
+        return [(max(0, a - n), max(0, b - n)) for tid, (a, b) in zip(enc.ids, enc.offsets)
+                if tid not in self.processor.skip]
+
+    def highlight(self, query: str, passages: list[str], keep: float = 0.8) -> list[list[list[float]]]:
+        """Each passage's tokens that query tokens matched best, as [start, end, cosine] spans.
+
+        A passage token is kept when some query token's best match is it, with a cosine at
+        least `keep` times the passage's strongest; adjacent kept tokens are merged.
+        """
+        with tracer.start_as_current_span("pplx.highlight", attributes={"pplx.passages": len(passages)}):
+            q = self._tokens(query, "query")
+            q = q / np.linalg.norm(q, axis=1, keepdims=True)
+            out = []
+            for p in passages:
+                d, _ = self._doc_tokens(p)
+                offsets = self._doc_offsets(p)
+                if len(offsets) != len(d) or not len(d):
+                    out.append([])
+                    continue
+                dn = d / np.linalg.norm(d, axis=1, keepdims=True)
+                sim = q @ dn.T                              # query tokens x passage tokens
+                best = sim.argmax(1)
+                weight: dict[int, float] = {}
+                for qi, j in enumerate(best):
+                    weight[int(j)] = max(weight.get(int(j), 0.0), float(sim[qi, j]))
+                top = max(weight.values())
+                chosen = sorted((j, w) for j, w in weight.items() if w >= keep * top)
+                spans: list[list[float]] = []
+                for j, w in chosen:
+                    a, b = offsets[j]
+                    while a > 0 and p[a - 1].isalnum():            # snap to whole words
+                        a -= 1
+                    while b < len(p) and p[b].isalnum():
+                        b += 1
+                    while a < b and p[a].isspace():
+                        a += 1
+                    if spans and a <= spans[-1][1] + 1:
+                        spans[-1][1] = max(spans[-1][1], b)
+                        spans[-1][2] = max(spans[-1][2], w)
+                    else:
+                        spans.append([a, b, w])
+                out.append([[int(a), int(b), round(w, 3)] for a, b, w in spans])
+            return out
 
     def maxsim(self, query: str, passages: list[str]) -> list[float]:
         with tracer.start_as_current_span("pplx.maxsim", attributes={"pplx.passages": len(passages)}) as span:
@@ -154,6 +205,19 @@ async def rerank(request: Request) -> JSONResponse:
     return JSONResponse({"scores": scores})
 
 
+async def highlight(request: Request) -> JSONResponse:
+    body = await request.json()
+    q, passages = body.get("query"), body.get("passages")
+    if not isinstance(q, str) or not q.strip():
+        return _bad('"query" must be a non-empty string')
+    if not isinstance(passages, list) or not all(isinstance(p, str) for p in passages):
+        return _bad('"passages" must be a list of strings')
+    if len(passages) > MAX_PASSAGES:
+        return _bad(f"at most {MAX_PASSAGES} passages per request")
+    spans = await on_gpu(models().highlight, q, [p or " " for p in passages])
+    return JSONResponse({"spans": spans})
+
+
 async def health(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "models": models().dirs})
 
@@ -183,6 +247,7 @@ def create_app() -> Starlette:
     app = Starlette(routes=[
         Route("/query", query, methods=["POST"]),
         Route("/rerank", rerank, methods=["POST"]),
+        Route("/highlight", highlight, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
     ])
     _init_tracing(app)
