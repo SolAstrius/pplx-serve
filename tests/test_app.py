@@ -1,0 +1,46 @@
+"""Request contracts, with the models replaced by fakes (no weights needed)."""
+import pytest
+from starlette.testclient import TestClient
+
+from pplx_serve import app as appmod
+
+
+class FakeModels:
+    dirs = {"context": "c", "late": "l"}
+
+    def query_vectors(self, queries):
+        return [[len(q)] + [0] * 1023 for q in queries]
+
+    def maxsim(self, query, passages):
+        return [float(len(p)) for p in passages]
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(appmod, "MODELS", FakeModels())
+    return TestClient(appmod.app)
+
+
+def test_query_one_vector_per_text_in_order(client):
+    r = client.post("/query", json={"queries": ["ab", "abcd"]})
+    assert r.status_code == 200
+    e = r.json()["embeddings"]
+    assert [len(v) for v in e] == [1024, 1024] and [v[0] for v in e] == [2, 4]
+
+
+def test_rerank_one_score_per_passage(client):
+    r = client.post("/rerank", json={"query": "q", "passages": ["a", "abc", ""]})
+    assert r.status_code == 200 and r.json()["scores"] == [1.0, 3.0, 1.0]   # empty passage scored as " "
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/query", {"queries": []}), ("/query", {"queries": ["ok", " "]}), ("/query", {}),
+    ("/rerank", {"query": "", "passages": []}), ("/rerank", {"query": "q", "passages": "x"}),
+    ("/rerank", {"query": "q", "passages": ["p"] * (appmod.MAX_PASSAGES + 1)}),
+])
+def test_bad_requests_are_400(client, path, body):
+    assert client.post(path, json=body).status_code == 400
+
+
+def test_health(client):
+    assert client.get("/health").json() == {"ok": True, "models": {"context": "c", "late": "l"}}

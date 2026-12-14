@@ -1,0 +1,25 @@
+# pplx-serve
+
+The two model endpoints search-svc's `index: "v2"` calls, served from a Mac with Apple silicon: both
+pplx-embed-v2 models as MLX ports on the GPU.
+
+| endpoint | does | latency on an M1 Max |
+|---|---|---|
+| `POST /query` `{"queries": [...]}` → `{"embeddings": [[int8 x 1024]]}` | pplx-embed-v2-context-0.6b, the query path, int8 as the model emits it (`round(tanh(x)*127)`, as the stored vectors) | ~30 ms warm |
+| `POST /rerank` `{"query", "passages"}` → `{"scores"}` | pplx-embed-v2-late-0.6b MaxSim | ~2.2 s for 80 passages |
+| `GET /health` | | |
+
+All model calls run on one thread: MLX binds its GPU stream to the thread that made it.
+
+Runs as the launchd user agent `ink.astrius.pplx-serve` (nix-darwin flake), bound to the Mac's AWG
+mesh address so cluster pods reach it and nothing else does. search-svc treats it as optional: when
+it does not answer, v2 searches fall back to BM25.
+
+```sh
+PPLX_CONTEXT_DIR=… PPLX_LATE_DIR=… PPLX_HOST=127.0.0.1 PPLX_PORT=8711 uv run python -m pplx_serve.app
+uv run --group dev pytest
+```
+
+The weights are the MLX conversions in `~/repos/lab/embed-mlx/models/` (the late model's directory
+carries its own `code/pplx_mlx` package and NOTICE); the context model's code is the
+`pplx-context-mlx` package.

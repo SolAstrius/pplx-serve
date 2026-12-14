@@ -1,0 +1,25 @@
+[project]
+name = "pplx-serve"
+version = "0.1.0"
+description = "Scroll v2 query embedding and late-interaction rerank on Apple silicon (MLX), for search-svc"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mlx>=0.32",
+    "numpy>=2.0",
+    "pplx-context-mlx==0.1.2",
+    "safetensors>=0.5",
+    "starlette>=0.47",
+    "tokenizers>=0.21",
+    "uvicorn>=0.35",
+]
+
+[dependency-groups]
+dev = ["httpx>=0.28", "pytest>=8.0"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
