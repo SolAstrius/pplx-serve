@@ -198,7 +198,9 @@ def main() -> None:
     models()   # load before accepting requests
     host = os.environ.get("PPLX_HOST", "127.0.0.1")
     port = int(os.environ.get("PPLX_PORT", "8711"))
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    # Keep idle connections well past search-svc's pool expiry (4 s), so the client always
+    # retires a connection before this side closes it; uvicorn's default is 5 s.
+    uvicorn.run(app, host=host, port=port, log_level="warning", timeout_keep_alive=120)
 
 
 if __name__ == "__main__":
