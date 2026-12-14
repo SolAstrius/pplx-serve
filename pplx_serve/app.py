@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +38,8 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+
+from .stopwords import STOP
 
 log = logging.getLogger("pplx-serve")
 tracer = trace.get_tracer("pplx-serve")
@@ -95,6 +98,26 @@ class Models:
         """
         with tracer.start_as_current_span("pplx.highlight", attributes={"pplx.passages": len(passages)}):
             q = self._tokens(query, "query")
+            # Which query tokens may choose a highlight: not the "[Q] " prefix, not punctuation,
+            # not function words ("why", "to", "почему"): those align with filler in the passage.
+            tok = self.processor.tokenizer
+            enc = tok.encode("[Q] " + query, add_special_tokens=False)
+            prefix = len(tok.encode("[Q] ", add_special_tokens=False).ids)
+            words = {}
+            for i, (a, b) in enumerate(enc.offsets):
+                if i < prefix:
+                    continue
+                # the whole word this token belongs to, so "почему" is caught even when split
+                text = "[Q] " + query
+                while a > 0 and text[a - 1].isalnum():
+                    a -= 1
+                while b < len(text) and text[b].isalnum():
+                    b += 1
+                words[i] = text[a:b].strip().lower()
+            keep_rows = [i for i, w in words.items() if w and any(c.isalnum() for c in w) and w not in STOP]
+            if len(keep_rows) == len(q) - 0 and not keep_rows:
+                keep_rows = list(range(len(q)))
+            q = q[keep_rows] if keep_rows and len(enc.ids) == len(q) else q[prefix:]
             q = q / np.linalg.norm(q, axis=1, keepdims=True)
             out = []
             for p in passages:
@@ -120,12 +143,14 @@ class Models:
                         b += 1
                     while a < b and p[a].isspace():
                         a += 1
+                    if p[a:b].strip().lower() in STOP:               # a lone function word
+                        continue
                     if spans and a <= spans[-1][1] + 1:
                         spans[-1][1] = max(spans[-1][1], b)
                         spans[-1][2] = max(spans[-1][2], w)
                     else:
                         spans.append([a, b, w])
-                out.append([[int(a), int(b), round(w, 3)] for a, b, w in spans])
+                out.append([t for t in (_trim(p, a, b, w) for a, b, w in spans) if t])
             return out
 
     def maxsim(self, query: str, passages: list[str]) -> list[float]:
@@ -141,6 +166,25 @@ class Models:
                                  "pplx.query_tokens": len(q), "pplx.doc_tokens": doc_tokens,
                                  "pplx.cache_size": len(self.doc_cache)})
             return scores
+
+
+_WORD = re.compile(r"\w+", re.UNICODE)
+
+
+def _trim(text: str, a: int, b: int, w: float) -> list | None:
+    """Trim function words off both ends of a span; None when nothing meaningful is left.
+
+    Merged spans pick up the filler a content word sits next to ("of adult males"); a span of
+    nothing but function words, or of words no longer than three letters, is dropped.
+    """
+    words = [(m.start() + a, m.end() + a, m.group().lower()) for m in _WORD.finditer(text[a:b])]
+    while words and words[0][2] in STOP:
+        words.pop(0)
+    while words and words[-1][2] in STOP:
+        words.pop()
+    if not words or all(len(x[2]) <= 3 for x in words):
+        return None
+    return [int(words[0][0]), int(words[-1][1]), round(w, 3)]
 
 
 MODELS: Models | None = None
