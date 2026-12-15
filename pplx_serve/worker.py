@@ -1,31 +1,22 @@
-"""Index worker: book context windows from indexing-svc, embed them here, send the vectors back.
+# SPDX-License-Identifier: Apache-2.0
+"""Index worker: leases windows of chunks from an indexer's /work API, embeds them here, sends the
+vectors back.
 
-Runs inside pplx-serve when PPLX_INDEXER_URL is set, on the same model and the
-same GPU thread as search. Each batch of windows is one turn on that thread,
-so a search waits behind one batch (about a second), never behind a book.
+Runs inside the server when PPLX_INDEXER_URL is set, on the same model and GPU thread as search: each
+batch of windows is one turn at the lowest priority, so a search waits behind one batch (about a
+second), never behind a book. With no windows to embed it leases short texts (book names) and embeds
+them with the query path, since names are compared name to name.
 
-  PPLX_INDEXER_URL          https://index.books.sol.moe (the /work API)
-  PPLX_INDEXER_TOKEN_FILE   file holding the bearer token (default ~/.config/pplx-serve/indexer-token)
-  PPLX_WORKER_NAME          default: this host's short name
-  PPLX_WORKER_MAX_WINDOWS   windows per lease (default 32)
-  PPLX_WORKER_MAX_TOKENS    tokens per lease (default 49152)
-  PPLX_WORKER_MAX_JOB_CHUNKS  leave documents larger than this to other workers (default 20000)
-  PPLX_WORKER_IDLE_S        wait between asks when there is nothing (default 60)
+Protocol (bearer token from PPLX_INDEXER_TOKEN_FILE):
+  POST /work/book                    {worker, model, models, max_windows, max_tokens, max_job_chunks, info}
+                                     -> 204, or {lease_id, model, windows: [{job_id, window_index, chunks}]}
+  POST /work/leases/<id>/vectors     {worker, windows: [{job_id, window_index, vectors: base64 int8}]}
+                                     -> {accepted, refused}; partial results extend the lease
+  POST /work/leases/<id>/release     hands back what was not sent
+  POST /work/texts/book, /work/texts/<id>/vectors, /work/texts/<id>/release: the same for texts
 
-With no windows to embed it books names (`texts` leases): short strings embedded with the query
-path, since names are compared name to name.
-  PPLX_WORKER_POLICY_FILE   the power policy (default ~/.config/pplx-serve/worker.json)
-
-Power policy, read before every lease and every batch, so a change takes effect within a
-second or two and needs no restart (edit the file, or POST /worker on pplx-serve):
-
-  {"enabled": true, "on_battery": false, "battery_floor": 15}
-
-On AC power the worker works whenever it is enabled. On battery it works only with
-"on_battery": true, and never at or below "battery_floor" percent: it stops between two
-batches, sends what it has, and hands the rest of the lease back.
-Defaults: enabled, AC only, floor 15. PPLX_WORKER_ON_BATTERY=1 and PPLX_WORKER_BATTERY_FLOOR
-set the defaults the file overrides.
+The power policy (PowerPolicy) is read before every lease and every batch, so a change takes effect
+within a second or two and needs no restart: edit the file or POST /worker.
 """
 
 from __future__ import annotations
@@ -34,176 +25,215 @@ import asyncio
 import base64
 import json
 import logging
-import os
-import socket
 import re
+import socket
 import subprocess
 import time
+from dataclasses import asdict, dataclass
+from typing import Any
 
 import httpx
 import numpy as np
 
+from .config import WorkerSettings
+from .gpu import BULK
+from .runtime import Runtime
+
 log = logging.getLogger("pplx-serve.worker")
 
-
-def _env_int(name: str, default: int) -> int:
-    return int(os.environ.get(name, default))
+TEXTS_PER_TURN = 128
 
 
-POLICY_FILE = os.path.expanduser(os.environ.get("PPLX_WORKER_POLICY_FILE", "~/.config/pplx-serve/worker.json"))
-DEFAULT_POLICY = {
-    "enabled": True,
-    "on_battery": os.environ.get("PPLX_WORKER_ON_BATTERY") == "1",
-    "battery_floor": int(os.environ.get("PPLX_WORKER_BATTERY_FLOOR", "15")),
-}
+@dataclass(frozen=True, slots=True)
+class Power:
+    ac: bool
+    percent: int | None
 
-
-def policy() -> dict:
-    try:
-        with open(POLICY_FILE) as f:
-            return {**DEFAULT_POLICY, **json.load(f)}
-    except FileNotFoundError:
-        return dict(DEFAULT_POLICY)
-    except (OSError, ValueError) as e:
-        log.warning("policy file %s unreadable (%s); not working until it is fixed", POLICY_FILE, e)
-        return {**DEFAULT_POLICY, "enabled": False}
-
-
-def set_policy(changes: dict) -> dict:
-    p = policy()
-    for k in ("enabled", "on_battery"):
-        if k in changes:
-            p[k] = bool(changes[k])
-    if "battery_floor" in changes:
-        p["battery_floor"] = max(0, min(100, int(changes["battery_floor"])))
-    os.makedirs(os.path.dirname(POLICY_FILE), exist_ok=True)
-    tmp = POLICY_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(p, f)
-    os.replace(tmp, POLICY_FILE)
-    return p
-
-
-def power() -> dict:
-    """{"ac": bool, "percent": int | None} from pmset; a Mac without a battery reads as AC."""
-    try:
-        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {"ac": True, "percent": None}
-    m = re.search(r"(\d+)%", out)
-    return {"ac": "Battery Power" not in out, "percent": int(m.group(1)) if m else None}
-
-
-def may_work() -> tuple[bool, str]:
-    p, pw = policy(), power()
-    if not p["enabled"]:
-        return False, "disabled"
-    if pw["ac"]:
-        return True, "on AC power"
-    if not p["on_battery"]:
-        return False, "on battery"
-    if pw["percent"] is not None and pw["percent"] <= p["battery_floor"]:
-        return False, f"battery {pw['percent']}% <= floor {p['battery_floor']}%"
-    return True, f"on battery {pw['percent']}%"
-
-
-STATE = {"working": False, "reason": "starting", "last_lease": None}
-
-
-async def run(on_gpu, models, plan_batches, model_name: str, batch_tokens: int) -> None:
-    loaded = await on_gpu(models)
-    url = os.environ["PPLX_INDEXER_URL"].rstrip("/")
-    token_file = os.path.expanduser(os.environ.get("PPLX_INDEXER_TOKEN_FILE", "~/.config/pplx-serve/indexer-token"))
-    name = os.environ.get("PPLX_WORKER_NAME") or socket.gethostname().split(".")[0]
-    want = {
-        "worker": name, "model": model_name, "models": [model_name, *loaded.adapters],
-        "max_windows": _env_int("PPLX_WORKER_MAX_WINDOWS", 32),
-        "max_tokens": _env_int("PPLX_WORKER_MAX_TOKENS", 49152),
-        "max_job_chunks": _env_int("PPLX_WORKER_MAX_JOB_CHUNKS", 20000),
-        "info": {"runtime": "mlx", "dtype": "float16", "host": socket.gethostname()},
-    }
-    idle = _env_int("PPLX_WORKER_IDLE_S", 60)
-    log.info("index worker %s -> %s", name, url)
-    while True:
+    @classmethod
+    def read(cls) -> Power:
+        """From pmset; a Mac without a battery reads as on AC."""
         try:
-            with open(token_file) as f:
-                token = f.read().strip()
-            async with httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {token}"},
-                                         timeout=httpx.Timeout(120.0, connect=10.0)) as c:
-                while True:
-                    ok, why = await asyncio.to_thread(may_work)
-                    STATE.update(working=False, reason=why)
-                    if not ok:
-                        await asyncio.sleep(min(idle, 30))
-                        continue
-                    r = await c.post("/work/book", json=want)
-                    if r.status_code == 204:
-                        # no windows: embed names (short texts, query path) if there are any
-                        t = await c.post("/work/texts/book", json={**want, "max_texts": 512})
-                        if t.status_code == 204:
-                            await asyncio.sleep(idle)
-                            continue
-                        t.raise_for_status()
-                        await _texts(c, t.json(), name, on_gpu, models)
-                        continue
-                    r.raise_for_status()
-                    await _lease(c, r.json(), name, on_gpu, models, plan_batches, batch_tokens)
-        except Exception as e:  # noqa: BLE001
-            log.warning("index worker: %s: %s; retrying in %ds", type(e).__name__, e, idle)
-            await asyncio.sleep(idle)
+            out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return cls(ac=True, percent=None)
+        m = re.search(r"(\d+)%", out)
+        return cls(ac="Battery Power" not in out, percent=int(m.group(1)) if m else None)
 
 
-async def _lease(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models, plan_batches, batch_tokens) -> None:
-    lid, windows = lease["lease_id"], lease["windows"]
-    t = time.time()
-    m = await on_gpu(models)
-    try:
-        lengths = await on_gpu(m.window_lengths, [w["chunks"] for w in windows])
-        sent = 0
-        STATE.update(working=True, last_lease=lid)
-        for batch in plan_batches(lengths, batch_tokens):
-            ok, why = await asyncio.to_thread(may_work)
-            if not ok:
-                log.info("lease %s: stopping, %s; handing back the rest", lid[:8], why)
-                STATE.update(working=False, reason=why)
-                break
-            vecs = await on_gpu(m.document_vectors, [windows[i]["chunks"] for i in batch], lease["model"])
-            items = [{"job_id": windows[i]["job_id"], "window_index": windows[i]["window_index"],
-                      "vectors": base64.b64encode(np.asarray(v).astype(np.int8).tobytes()).decode()}
-                     for i, v in zip(batch, vecs, strict=True)]
-            r = await c.post(f"/work/leases/{lid}/vectors", json={"worker": name, "windows": items})
-            r.raise_for_status()
-            out = r.json()
-            sent += out["accepted"]
-            if out["refused"] and not out["accepted"]:
-                log.warning("lease %s: refused %s; dropping it", lid, out["refused"][:2])
-                break
-        log.info("lease %s: %d/%d windows, %d tokens, %.1fs%s", lid[:8], sent, len(windows), sum(lengths),
-                 time.time() - t, f", {lease['model'].partition('+')[2]}" if "+" in lease["model"] else "")
-    finally:
-        STATE["working"] = False
-        await c.post(f"/work/leases/{lid}/release")
+class PowerPolicy:
+    """{"enabled", "on_battery", "battery_floor"}, kept in a JSON file. On AC the worker works whenever it
+    is enabled; on battery only with "on_battery", and never at or below "battery_floor" percent: it then
+    stops between two batches, sends what it has and hands the rest of the lease back."""
+
+    def __init__(self, settings: WorkerSettings) -> None:
+        self.file = settings.policy_file
+        self.defaults: dict[str, Any] = {
+            "enabled": True,
+            "on_battery": settings.on_battery,
+            "battery_floor": settings.battery_floor,
+        }
+
+    def read(self) -> dict[str, Any]:
+        try:
+            return {**self.defaults, **json.loads(self.file.read_text())}
+        except FileNotFoundError:
+            return dict(self.defaults)
+        except (OSError, ValueError) as e:
+            log.warning("policy file %s unreadable (%s); not working until it is fixed", self.file, e)
+            return {**self.defaults, "enabled": False}
+
+    def update(self, changes: dict[str, Any]) -> dict[str, Any]:
+        p = self.read()
+        for k in ("enabled", "on_battery"):
+            if k in changes:
+                p[k] = bool(changes[k])
+        if "battery_floor" in changes:
+            p["battery_floor"] = max(0, min(100, int(changes["battery_floor"])))
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(p))
+        tmp.replace(self.file)
+        return p
+
+    def may_work(self) -> tuple[bool, str]:
+        p, pw = self.read(), Power.read()
+        if not p["enabled"]:
+            return False, "disabled"
+        if pw.ac:
+            return True, "on AC power"
+        if not p["on_battery"]:
+            return False, "on battery"
+        if pw.percent is not None and pw.percent <= p["battery_floor"]:
+            return False, f"battery {pw.percent}% <= floor {p['battery_floor']}%"
+        return True, f"on battery {pw.percent}%"
 
 
-async def _texts(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models) -> None:
-    """Embed a lease of short texts (names) with the query path and send the vectors back."""
-    lid, texts = lease["lease_id"], lease["texts"]
-    t = time.time()
-    m = await on_gpu(models)
-    sent = 0
-    try:
-        for i in range(0, len(texts), 128):
-            part = texts[i:i + 128]
-            ok, why = await asyncio.to_thread(may_work)
-            if not ok:
-                STATE.update(working=False, reason=why)
-                break
-            vecs = await on_gpu(m.query_vectors, [x["text"] for x in part])
-            items = [{"id": x["id"], "vector": base64.b64encode(np.asarray(v, dtype=np.int8).tobytes()).decode()}
-                     for x, v in zip(part, vecs, strict=True)]
-            r = await c.post(f"/work/texts/{lid}/vectors", json={"worker": name, "items": items})
-            r.raise_for_status()
-            sent += r.json()["accepted"]
-        log.info("texts %s: %d/%d names, %.1fs", lid[:8], sent, len(texts), time.time() - t)
-    finally:
-        await c.post(f"/work/texts/{lid}/release")
+class IndexWorker:
+    def __init__(self, runtime: Runtime, settings: WorkerSettings) -> None:
+        self.rt, self.settings = runtime, settings
+        self.policy = PowerPolicy(settings)
+        self.state: dict[str, Any] = {"working": False, "reason": "starting", "last_lease": None}
+
+    def status(self) -> dict[str, Any]:
+        ok, why = self.policy.may_work()
+        return {
+            "configured": True,
+            "policy": self.policy.read(),
+            "power": asdict(Power.read()),
+            "may_work": ok,
+            "why": why,
+            **self.state,
+        }
+
+    def _offer(self) -> dict[str, Any]:
+        s, m = self.settings, self.rt.m
+        return {
+            "worker": s.name,
+            "model": m.context_model,
+            "models": m.context_models,
+            "max_windows": s.max_windows,
+            "max_tokens": s.max_tokens,
+            "max_job_chunks": s.max_job_chunks,
+            "info": {"runtime": "mlx", "dtype": "float16", "host": socket.gethostname()},
+        }
+
+    async def _may_work(self) -> bool:
+        ok, why = await asyncio.to_thread(self.policy.may_work)
+        self.state["reason"] = why
+        if not ok:
+            self.state["working"] = False
+        return ok
+
+    async def run(self) -> None:
+        s = self.settings
+        log.info("index worker %s -> %s", s.name, s.url)
+        while True:
+            try:
+                token = s.token_file.read_text().strip()
+                async with httpx.AsyncClient(
+                    base_url=s.url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=httpx.Timeout(120.0, connect=10.0),
+                ) as client:
+                    await self._serve(client)
+            except Exception as e:  # noqa: BLE001 - the worker must outlive the indexer's outages
+                log.warning("index worker: %s: %s; retrying in %ds", type(e).__name__, e, s.idle_s)
+                await asyncio.sleep(s.idle_s)
+
+    async def _serve(self, client: httpx.AsyncClient) -> None:
+        offer = self._offer()
+        while True:
+            if not await self._may_work():
+                await asyncio.sleep(min(self.settings.idle_s, 30))
+                continue
+            r = await client.post("/work/book", json=offer)
+            if r.status_code != 204:
+                r.raise_for_status()
+                await self._windows(client, r.json())
+                continue
+            t = await client.post("/work/texts/book", json={**offer, "max_texts": 512})
+            if t.status_code == 204:
+                await asyncio.sleep(self.settings.idle_s)
+                continue
+            t.raise_for_status()
+            await self._texts(client, t.json())
+
+    async def _windows(self, client: httpx.AsyncClient, lease: dict[str, Any]) -> None:
+        lid, windows, model = lease["lease_id"], lease["windows"], lease["model"]
+        t, sent, tokens = time.time(), 0, 0
+        self.state.update(working=True, last_lease=lid)
+        try:
+            chunks = [w["chunks"] for w in windows]
+            lengths = await self.rt.lengths(chunks)
+            for batch in self.rt.batches(lengths):
+                if not await self._may_work():
+                    log.info("lease %s: stopping, %s; handing back the rest", lid[:8], self.state["reason"])
+                    break
+                vecs = await self.rt.window_batch([chunks[i] for i in batch], model, BULK)
+                tokens += sum(lengths[i] for i in batch)
+                items = [
+                    {"job_id": windows[i]["job_id"], "window_index": windows[i]["window_index"], "vectors": _b64(v)}
+                    for i, v in zip(batch, vecs, strict=True)
+                ]
+                r = await client.post(
+                    f"/work/leases/{lid}/vectors", json={"worker": self.settings.name, "windows": items}
+                )
+                r.raise_for_status()
+                out = r.json()
+                sent += out["accepted"]
+                if out["refused"] and not out["accepted"]:
+                    log.warning("lease %s: refused %s; dropping it", lid, out["refused"][:2])
+                    break
+            log.info(
+                "lease %s: %d/%d windows, %d tokens, %.1fs%s",
+                lid[:8],
+                sent,
+                len(windows),
+                tokens,
+                time.time() - t,
+                f", {model.partition('+')[2]}" if "+" in model else "",
+            )
+        finally:
+            self.state["working"] = False
+            await client.post(f"/work/leases/{lid}/release")
+
+    async def _texts(self, client: httpx.AsyncClient, lease: dict[str, Any]) -> None:
+        lid, texts = lease["lease_id"], lease["texts"]
+        t, sent = time.time(), 0
+        try:
+            for i in range(0, len(texts), TEXTS_PER_TURN):
+                if not await self._may_work():
+                    break
+                part = texts[i : i + TEXTS_PER_TURN]
+                vecs = await self.rt.text_vectors([x["text"] for x in part], "query", priority=BULK)
+                items = [{"id": x["id"], "vector": _b64(v)} for x, v in zip(part, vecs, strict=True)]
+                r = await client.post(f"/work/texts/{lid}/vectors", json={"worker": self.settings.name, "items": items})
+                r.raise_for_status()
+                sent += r.json()["accepted"]
+            log.info("texts %s: %d/%d names, %.1fs", lid[:8], sent, len(texts), time.time() - t)
+        finally:
+            await client.post(f"/work/texts/{lid}/release")
+
+
+def _b64(vectors: Any) -> str:
+    return base64.b64encode(np.asarray(vectors).astype(np.int8).tobytes()).decode()

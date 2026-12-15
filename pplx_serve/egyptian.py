@@ -1,7 +1,9 @@
-"""Is a text Egyptian in transliteration? TLA's spelling, other editions' (jw.f), ASCII (nTr), scans and fonts that lost the letters.
+# SPDX-License-Identifier: Apache-2.0
+"""Is a text Egyptian in transliteration? TLA's spelling, other editions' (jw.f), ASCII (nTr), scans and
+fonts that lost the letters.
 
-Logistic regression over character 1-3-grams, as a table of weights: no libraries, about 10 microseconds a word. Trained and measured by
-lab/embed-mlx/egyptian/detect/export.py; this file and egyptian_ngrams.json are the same in pplx-serve and the indexer.
+Logistic regression over character 1-3-grams, as a table of weights: no libraries, about 10 microseconds
+a word. egyptian_ngrams.json is the trained table; the indexer carries the same two files.
 """
 
 from __future__ import annotations
@@ -24,14 +26,12 @@ def score(text: str) -> float:
     """Probability that the whole of `text` is Egyptian. Meant for up to a dozen words: see share()."""
     bias, weights = _table()
     grams: Counter[str] = Counter()
-    for w in text.split():
-        w = f" {w} "
-        for n in (1, 2, 3):
-            if n == 1:
-                grams.update(w)
-                continue
-            for i in range(max(1, len(w) - n + 1)):
-                grams[w[i:i + n]] += 1
+    for word in text.split():
+        padded = f" {word} "
+        grams.update(padded)
+        for n in (2, 3):
+            for i in range(max(1, len(padded) - n + 1)):
+                grams[padded[i : i + n]] += 1
     grams = Counter({g: c for g, c in grams.items() if g in weights})
     norm = math.sqrt(sum(c * c for c in grams.values())) or 1.0
     z = bias + sum(weights[g] * c for g, c in grams.items()) / norm
@@ -43,7 +43,7 @@ def share(text: str, threshold: float = 0.9, words: int = 8) -> float:
     w = text.split()
     if not w:
         return 0.0
-    spans = [w[i:i + words] for i in range(0, max(1, len(w) - words // 2), words // 2)]
+    spans = [w[i : i + words] for i in range(0, max(1, len(w) - words // 2), words // 2)]
     return sum(score(" ".join(s)) > threshold for s in spans) / len(spans)
 
 
@@ -53,8 +53,8 @@ def mostly(text: str, threshold: float = 0.9, words: int = 8) -> bool:
     w = text.split()
     if not w:
         return False
-    spans = [w[i:i + words] for i in range(0, max(1, len(w) - words // 2), words // 2)]
-    spare = len(spans) // 3                     # so many may be something else: ordinary prose is settled by a third of it
+    spans = [w[i : i + words] for i in range(0, max(1, len(w) - words // 2), words // 2)]
+    spare = len(spans) // 3  # so many may be something else: ordinary prose is settled by a third of it
     for s in spans:
         if score(" ".join(s)) <= threshold:
             spare -= 1
@@ -68,6 +68,6 @@ _SURE = re.compile(r"[\uA722\uA723\uA725\uA7BC\uA7BD\u1E96\u032F]|\w ?[.=\u2E17]
 
 
 def question(text: str) -> bool:
-    """Is a search typed in Egyptian? Stricter than for a passage: a short word without vowels may be anything (ntfs, pt),
-    so it takes three words, or a letter or an ending nobody else has."""
+    """Is a search typed in Egyptian? Stricter than for a passage: a short word without vowels may be
+    anything (ntfs, pt), so it takes three words, or a letter or an ending nobody else has."""
     return (len(text.split()) >= 3 or bool(_SURE.search(text))) and mostly(text)

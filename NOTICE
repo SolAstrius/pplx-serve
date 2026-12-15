@@ -1,0 +1,14 @@
+pplx-serve
+Copyright 2026 Sol Astrius Phoenix
+https://src.astrius.ink/pplx-serve
+
+Licensed under the Apache License, Version 2.0 (LICENSE.txt).
+
+pplx_serve/pplx_mlx is the MLX implementation of pplx-embed-v2-late-0.6b from the Hugging Face
+repository Nurymanau/pplx-embed-v2-late-0.6b-MLX, revision 5cb121dd72cbb394205a11414dc1305597a6c054,
+with one change (see pplx_serve/pplx_mlx/NOTICE). Its licence and those of the code it derives from
+are in pplx_serve/pplx_mlx/LICENSE and pplx_serve/pplx_mlx/licenses/.
+
+No model weights are included. pplx-embed-v2-context-0.6b and pplx-embed-v2-late-0.6b are Perplexity
+AI's models, published under the MIT licence; the server downloads them from Hugging Face at pinned
+revisions unless local copies are configured.

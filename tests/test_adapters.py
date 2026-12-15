@@ -1,30 +1,39 @@
-"""The Egyptian adapter on the real weights: same vectors as the box that trained it, and the base untouched after."""
+"""The Egyptian adapter on the real weights: same vectors as the run that trained it, and the base untouched
+after. Needs the weights and the training outputs (PPLX_LAB_DIR); skipped without them."""
+
 import json
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
+from pplx_context_mlx import load_model
 
-LAB = Path.home() / "repos/lab/embed-mlx"
+from pplx_serve.adapters import load_all
+from pplx_serve.config import Settings
+
+LAB = Path(os.environ.get("PPLX_LAB_DIR", "~/repos/lab/embed-mlx")).expanduser()
 CONTEXT = LAB / "models/pplx-embed-v2-context-0.6b"
-BASE = "perplexity-ai/pplx-embed-v2-context-0.6b@91073e9a1fa6"
-needs_weights = pytest.mark.skipif(not (LAB / "models/adapters/egy-translit.safetensors").exists(), reason="weights not here")
+ADAPTERS = LAB / "models/adapters"
+BASE = Settings().context_model
+pytestmark = pytest.mark.skipif(not (ADAPTERS / "egy-translit.safetensors").exists(), reason="weights not here")
 
 
-@needs_weights
+def unit(v):
+    return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+
 def test_adapter_matches_training_and_leaves_the_base_alone():
-    from pplx_context_mlx import load_model
-
-    from pplx_serve.adapters import load_all
     enc = load_model(str(CONTEXT), dtype="float16")
-    found = load_all(str(LAB / "models/adapters"), BASE, enc.model)
+    found = load_all(ADAPTERS, BASE, enc.model)
     name = f"{BASE}+lora:egy-translit@a28fc9a40131"
     assert name in found
-    rows = [json.loads(line) for line in open(LAB / "egyptian/data/test.jsonl")][:24]
-    texts = [[r["egy"]] for r in rows]
-    unit = lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)  # noqa: E731
-    embed = lambda: unit(np.stack([np.asarray(v)[0] for v in enc.encode(texts)]).astype(np.float32))  # noqa: E731
+    with (LAB / "egyptian/data/test.jsonl").open() as f:
+        texts = [[json.loads(line)["egy"]] for line in f][:24]
+
+    def embed():
+        return unit(np.stack([np.asarray(v)[0] for v in enc.encode(texts)]).astype(np.float32))
+
     before = embed()
     with found[name].on(enc.model):
         on = embed()
@@ -38,11 +47,7 @@ def test_adapter_matches_training_and_leaves_the_base_alone():
     assert np.array_equal(before, embed())
 
 
-@needs_weights
 def test_an_adapter_of_another_base_is_left_out():
-    from pplx_context_mlx import load_model
-
-    from pplx_serve.adapters import load_all
     enc = load_model(str(CONTEXT), dtype="float16")
-    assert load_all(str(LAB / "models/adapters"), "someone/else@000000000000", enc.model) == {}
-    assert load_all(os.devnull, BASE, enc.model) == {}
+    assert load_all(ADAPTERS, "someone/else@000000000000", enc.model) == {}
+    assert load_all(Path(os.devnull), BASE, enc.model) == {}

@@ -16,5 +16,6 @@ used by PyTorch / torchvision v2. The first failed diagnostic used torchvision
 v1's float-cast path; v2 is the path actually used by Transformers 5.19.0.
 See licenses/PYTORCH_LICENSE. Native image size limits are explicit local policy.
 
-Vendored into pplx-serve from ~/repos/lab/embed-mlx/models/pplx-embed-v2-late-0.6b/code/pplx_mlx; the one change
-is model.py's input guard, which now admits right-padded text batches (see tests/test_batch.py).
+Vendored into pplx-serve from Nurymanau/pplx-embed-v2-late-0.6b-MLX, revision
+5cb121dd72cbb394205a11414dc1305597a6c054, code/pplx_mlx. The one change is model.py's input guard, which
+now admits right-padded text batches (see tests/test_batch.py).

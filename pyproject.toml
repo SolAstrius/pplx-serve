@@ -1,9 +1,15 @@
 [project]
 name = "pplx-serve"
-version = "0.1.0"
-description = "Scroll v2 query embedding and late-interaction rerank on Apple silicon (MLX), for search-svc"
+version = "0.2.0"
+description = "pplx-embed-v2 embeddings and late-interaction rerank on Apple silicon (MLX): native, OpenAI-compatible and Cohere-style endpoints, with an optional pull worker for an indexer"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE.txt", "NOTICE", "pplx_serve/pplx_mlx/LICENSE", "pplx_serve/pplx_mlx/NOTICE", "pplx_serve/pplx_mlx/licenses/*"]
+authors = [{ name = "Sol Astrius Phoenix", email = "me@danielsol.dev" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.28",
+    "huggingface-hub>=0.30",
     "mlx>=0.32",
     "numpy>=2.0",
     "opentelemetry-api>=1.46.1",
@@ -18,12 +24,59 @@ dependencies = [
     "uvicorn>=0.35",
 ]
 
+[project.urls]
+Source = "https://src.astrius.ink/pplx-serve"
+
+[project.scripts]
+pplx-serve = "pplx_serve.app:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pplx_serve"]
+
 [dependency-groups]
-dev = ["httpx>=0.28", "pytest>=8.0"]
+dev = ["pytest>=8.0", "pyright>=1.1.400", "ruff>=0.12"]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 120
+extend-exclude = ["pplx_serve/pplx_mlx"]  # vendored as published upstream, kept diffable
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PL", "PERF", "C4", "RET", "PIE", "ANN", "BLE", "SLF", "PTH", "N"]
+ignore = [
+    "PLR0913",  # endpoints and loaders take their settings explicitly
+    "PLR2004",  # magic values are the protocol's (status codes, percent)
+    "PLR0912", "PLR0915",
+    "RUF001", "RUF002", "RUF003",  # Cyrillic and typographic characters in text are intended
+    "ANN401",
+    "N818",
+    "SIM905",  # word lists stay one readable string  # BadRequest, CallerGone: named for what happened
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "PLR2004", "SLF001", "S101", "E731"]
+
+[tool.pyright]
+include = ["pplx_serve", "tests"]
+exclude = ["pplx_serve/pplx_mlx", "**/__pycache__", ".venv"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+venvPath = "."
+venv = ".venv"
+
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+reportUnknownParameterType = false
+reportUnknownArgumentType = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportMissingParameterType = false
+reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

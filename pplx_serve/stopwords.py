@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
 """Function words, for highlighting only: late-interaction token vectors are contextual, so a
 "the" aligns as strongly as a noun and the cosine cannot tell them apart. Matching them is not
 what a reader wants marked. Lowercase; the library's main languages."""
 
-STOP = set("""
+STOP = frozenset(
+    """
 a an the and or but nor so yet if then than that this these those there here what which who whom whose
 why how when where while of in on at to from by for with without within into onto upon about above
 below over under between among through during before after since until as is are was were be been
@@ -23,4 +25,5 @@ quoi dont où il elle ils elles nous vous je tu ce cette ces au aux
 el los las y o pero no es son era en con por para sin que quien como cuando donde lo se su sus
 et in est non ad cum de ex per pro sed ut ab quod qui quae quam sunt esse etiam atque neque nec
 il lo gli e o ma è sono era nel nella con per tra fra che chi come quando dove
-""".split())
+""".split()
+)

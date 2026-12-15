@@ -1,141 +1,250 @@
-"""OpenAI-compatible embeddings: POST /v1/embeddings, GET /v1/models.
+# SPDX-License-Identifier: Apache-2.0
+"""OpenAI-compatible embeddings and a Cohere/Jina-style rerank, under /v1.
 
-For clients that speak only the OpenAI embeddings API (Obsidian plugins, LangChain, LlamaIndex,
-anything with a "custom OpenAI base URL" field): base URL http://<host>:8711/v1.
+For clients with a "custom OpenAI base URL" field (Obsidian plugins, LangChain, LlamaIndex, the
+openai SDKs): base URL http://<host>:8711/v1. With PPLX_API_KEY set, every /v1 request needs
+"Authorization: Bearer <key>". Errors come in OpenAI's shape: {"error": {"message", "type", "param"}}.
 
-The model is asymmetric: a question and the passage that answers it are encoded differently.
-The OpenAI request has no field for that, so the model name chooses:
+POST /v1/embeddings
+  The model is asymmetric: a question and the passage that answers it are encoded differently, and
+  the OpenAI request has no field for that, so the model name chooses:
+    pplx-embed-v2-context-0.6b         the document path ("[D] "), the default: notes, passages,
+                                       note-to-note similarity
+    pplx-embed-v2-context-0.6b-query   the query path ("[Q] "): questions typed into a search box
+  "input_type" (Cohere/Voyage/NIM style: query, search_query, document, passage, search_document)
+  overrides the name. The prefixes are the server's: send bare text.
 
-  pplx-embed-v2-context-0.6b         the document path ("[D] "), the default: notes, passages,
-                                     note-to-note similarity
-  pplx-embed-v2-context-0.6b-query   the query path ("[Q] "): questions typed into a search box
+  "input" is a string or a list of strings, {"text": str} and {"image": str}. An image is a data URI
+  or bare base64; URLs are not fetched. The vision path cuts an image into "image_chunks" horizontal
+  strips (default 8, as Scroll's page vectors), a vector each; "embedding" is their mean, and
+  "return_strips": true adds the strips' vectors as "strips".
 
-"input_type" (Cohere/Voyage/NIM style: "query", "search_query", "document", "passage",
-"search_document") overrides the name, for clients that can send it.
+  Each text is one chunk encoded whole, up to PPLX_OPENAI_MAX_TOKENS (refused beyond, as OpenAI does,
+  not cut). Vectors are unit-length floats, so dot product and cosine agree; "encoding_format" float or
+  base64 (little-endian float32, the openai JS SDK's default); "dimensions" only 1024. Token-id inputs
+  are refused: they are another tokenizer's ids.
 
-Each text is one chunk, encoded whole; the vector is the model's int8 output as unit-length floats,
-so dot product and cosine agree. "encoding_format": "float" or "base64" (little-endian float32, what
-the openai JS SDK asks for by default). "dimensions" is accepted only as 1024. Token-id inputs are
-refused: they are another tokenizer's ids. A text over PPLX_OPENAI_MAX_TOKENS (default 8192) is
-refused, as OpenAI does, rather than cut.
+POST /v1/rerank
+  {"query", "documents": [str | {"text": str}], "top_n"?, "return_documents"?} ->
+  {"results": [{"index", "relevance_score", "document"?: {"text"}}]}, best first. The score is the late
+  model's MaxSim averaged over the query's tokens: the mean of each query token's best cosine in the
+  passage, in [-1, 1] and comparable across queries of different lengths; an empty document scores -1.
 
-Texts are batched under PPLX_DOC_BATCH_TOKENS, one GPU turn per batch: query-path requests at query
-priority, documents after searches' reranks and before the index worker's windows.
-
-PPLX_API_KEY, when set, is required as "Authorization: Bearer <key>" on /v1/*.
+GET /v1/models
 """
+
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
 import hmac
-import os
+import io
 import time
+import uuid
+from typing import Any, cast
 
 import numpy as np
+from PIL import Image
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 
-from .gpu import QUERY, RANK
+from .models import Matrix, Task, log
+from .runtime import BadRequest, Runtime
+from .validation import Body
 
 BASE = "pplx-embed-v2-context-0.6b"
-MODELS = {BASE: "document", BASE + "-query": "query"}
-INPUT_TYPES = {"query": "query", "search_query": "query",
-               "document": "document", "passage": "document", "search_document": "document"}
-MAX_TOKENS = int(os.environ.get("PPLX_OPENAI_MAX_TOKENS", "8192"))
-MAX_INPUTS = int(os.environ.get("PPLX_OPENAI_MAX_INPUTS", "2048"))
-server = None   # the app module (its GPU queue, models, plan_batches), set by app.create_app:
-                # importing it here would load a second copy when it runs as __main__
+LATE = "pplx-embed-v2-late-0.6b"
+MODELS: dict[str, Task] = {BASE: "document", f"{BASE}-query": "query"}
+INPUT_TYPES: dict[str, Task] = {
+    "query": "query",
+    "search_query": "query",
+    "document": "document",
+    "passage": "document",
+    "search_document": "document",
+}
+MAX_IMAGE_CHUNKS = 32
 
 
-def _error(msg: str, status: int = 400, kind: str = "invalid_request_error", param: str | None = None) -> JSONResponse:
-    return JSONResponse({"error": {"message": msg, "type": kind, "param": param, "code": None}}, status_code=status)
+def error(message: str, status: int = 400, param: str | None = None) -> JSONResponse:
+    kind = {401: "authentication_error", 404: "not_found_error"}.get(status, "invalid_request_error")
+    return JSONResponse({"error": {"message": message, "type": kind, "param": param, "code": None}}, status_code=status)
 
 
-def _unauthorized(request: Request) -> JSONResponse | None:
-    key = os.environ.get("PPLX_API_KEY")
-    if not key:
-        return None
-    given = request.headers.get("authorization", "")
-    if given.startswith("Bearer ") and hmac.compare_digest(given[7:].encode(), key.encode()):
-        return None
-    return _error("invalid API key", 401, "authentication_error")
+def unit(x: Matrix) -> Matrix:
+    n = np.linalg.norm(x, axis=-1, keepdims=True)
+    return (x / np.where(n == 0, 1, n)).astype(np.float32)
 
 
-def unit_floats(vec: list[int]) -> np.ndarray:
-    v = np.asarray(vec, dtype=np.float32)
-    n = float(np.linalg.norm(v))
-    return v / n if n else v
+def encode_vector(x: Matrix, fmt: str) -> str | list[float]:
+    if fmt == "base64":
+        return base64.b64encode(x.astype("<f4").tobytes()).decode()
+    return [round(float(f), 7) for f in x]
 
 
-async def list_models(request: Request) -> JSONResponse:
-    if (denied := _unauthorized(request)):
-        return denied
-    now = int(time.time())
-    return JSONResponse({"object": "list", "data": [
-        {"id": m, "object": "model", "created": now, "owned_by": "perplexity-ai"} for m in MODELS]})
-
-
-async def embeddings(request: Request) -> JSONResponse:
-    if (denied := _unauthorized(request)):
-        return denied
+def decode_image(value: str, where: str, max_bytes: int) -> Image.Image:
+    """An RGB image from a data URI or bare base64."""
+    if value.startswith(("http://", "https://")):
+        raise BadRequest(f"{where}: image URLs are not fetched; send a data URI or base64", "input")
+    data = value.split(",", 1)[1] if value.startswith("data:") else value
+    if len(data) * 3 // 4 > max_bytes:
+        raise BadRequest(f"{where}: image larger than {max_bytes // (1024 * 1024)} MB", "input")
     try:
-        body = await request.json()
-    except ValueError:
-        return _error("the body is not JSON")
-    if not isinstance(body, dict):
-        return _error("expected a JSON object")
+        image = Image.open(io.BytesIO(base64.b64decode(data)))
+        image.load()
+        return image.convert("RGB")
+    except (binascii.Error, ValueError, OSError, Image.DecompressionBombError) as e:
+        raise BadRequest(f"{where}: not a readable image ({e})", "input") from None
 
-    model = body.get("model") or BASE
-    if model not in MODELS:
-        return _error(f"model must be one of {list(MODELS)}", 404, param="model")
-    task = MODELS[model]
-    if "input_type" in body and body["input_type"] is not None:
-        if body["input_type"] not in INPUT_TYPES:
-            return _error(f"input_type must be one of {list(INPUT_TYPES)}", param="input_type")
-        task = INPUT_TYPES[body["input_type"]]
 
-    texts = body.get("input")
-    if isinstance(texts, str):
-        texts = [texts]
-    if not isinstance(texts, list) or not texts:
-        return _error("input must be a string or a non-empty list of strings", param="input")
-    if not all(isinstance(t, str) for t in texts):
-        return _error("input must be text: token ids from another tokenizer cannot be read", param="input")
-    if not all(t.strip() for t in texts):
-        return _error("input must not contain empty strings", param="input")
-    if len(texts) > MAX_INPUTS:
-        return _error(f"at most {MAX_INPUTS} inputs per request", param="input")
+def parse_inputs(raw: object, limit: int) -> list[tuple[str, str]]:
+    """[(kind, value)], kind "text" or "image", in input order."""
+    if isinstance(raw, str | dict):
+        items: list[object] = [raw]
+    elif isinstance(raw, list):
+        items = cast("list[object]", raw)
+    else:
+        items = []
+    if not items:
+        raise BadRequest("input must be a string or a non-empty list", "input")
+    if len(items) > limit:
+        raise BadRequest(f"at most {limit} inputs per request", "input")
+    out: list[tuple[str, str]] = []
+    for i, item in enumerate(items):
+        if isinstance(item, list):
+            raise BadRequest(f"input[{i}]: text expected; token ids from another tokenizer cannot be read", "input")
+        fields = cast("dict[str, object]", item) if isinstance(item, dict) else {"text": item}
+        text, image = fields.get("text"), fields.get("image")
+        if isinstance(text, str) and image is None:
+            if not text.strip():
+                raise BadRequest(f"input[{i}] is empty", "input")
+            out.append(("text", text))
+        elif isinstance(image, str) and text is None:
+            out.append(("image", image))
+        else:
+            raise BadRequest(f'input[{i}]: a string, {{"text": str}} or {{"image": str}}', "input")
+    return out
 
-    fmt = body.get("encoding_format") or "float"
-    if fmt not in ("float", "base64"):
-        return _error('encoding_format must be "float" or "base64"', param="encoding_format")
-    dims = body.get("dimensions")
-    if dims is not None and dims != server.DIM:
-        return _error(f"dimensions: this model has {server.DIM} only", param="dimensions")
 
-    m = server.models()
-    lengths = await server.on_gpu(m.window_lengths, [[t] for t in texts])
-    if (long := next((i for i, n in enumerate(lengths) if n > MAX_TOKENS), None)) is not None:
-        return _error(f"input[{long}] has {lengths[long]} tokens, at most {MAX_TOKENS}", param="input")
+class OpenAIApi:
+    def __init__(self, runtime: Runtime) -> None:
+        self.rt = runtime
 
-    priority = QUERY if task == "query" else RANK
-    out: list[np.ndarray | None] = [None] * len(texts)
-    t0 = time.time()
-    for batch in server.plan_batches(lengths, server.DOC_BATCH_TOKENS):
-        vecs = await server.for_caller(request, priority, m.query_vectors, [texts[i] for i in batch], task)
-        for i, v in zip(batch, vecs, strict=True):
-            out[i] = unit_floats(v)
-    server.log.info("v1/embeddings n=%d task=%s tokens=%d %.0fms", len(texts), task, sum(lengths),
-                    (time.time() - t0) * 1000)
+    @property
+    def routes(self) -> list[Route]:
+        return [
+            Route("/v1/embeddings", self.embeddings, methods=["POST"]),
+            Route("/v1/rerank", self.rerank, methods=["POST"]),
+            Route("/v1/models", self.list_models, methods=["GET"]),
+        ]
 
-    def encode(v: np.ndarray):
-        if fmt == "base64":
-            return base64.b64encode(v.astype("<f4").tobytes()).decode()
-        return [round(float(x), 7) for x in v]
+    def _authorize(self, request: Request) -> None:
+        key = self.rt.settings.api_key
+        given = request.headers.get("authorization", "")
+        if key and not (given.startswith("Bearer ") and hmac.compare_digest(given[7:].encode(), key.encode())):
+            raise BadRequest("invalid API key", status=401)
 
-    return JSONResponse({
-        "object": "list",
-        "data": [{"object": "embedding", "index": i, "embedding": encode(v)} for i, v in enumerate(out)],
-        "model": model,
-        "usage": {"prompt_tokens": sum(lengths), "total_tokens": sum(lengths)},
-    })
+    async def _body(self, request: Request) -> Body:
+        self._authorize(request)
+        return await Body.read(request)
+
+    @staticmethod
+    def _model_task(body: Body) -> tuple[str, Task]:
+        model = body.get("model") or BASE
+        if model not in MODELS:
+            raise BadRequest(f"model must be one of {list(MODELS)}", "model", 404)
+        input_type = body.get("input_type")
+        if input_type is None:
+            return model, MODELS[model]
+        if input_type not in INPUT_TYPES:
+            raise BadRequest(f"input_type must be one of {list(INPUT_TYPES)}", "input_type")
+        return model, INPUT_TYPES[input_type]
+
+    async def embeddings(self, request: Request) -> JSONResponse:
+        body = await self._body(request)
+        rt, s = self.rt, self.rt.settings
+        model, task = self._model_task(body)
+        fmt = body.get("encoding_format") or "float"
+        if fmt not in ("float", "base64"):
+            raise BadRequest('encoding_format must be "float" or "base64"', "encoding_format")
+        if body.get("dimensions") not in (None, 1024):
+            raise BadRequest("dimensions: this model has 1024 only", "dimensions")
+        chunks = body.integer("image_chunks", 8, 1, MAX_IMAGE_CHUNKS) or 8
+        items = parse_inputs(body.get("input"), s.openai_max_inputs)
+
+        texts = [(i, x) for i, (kind, x) in enumerate(items) if kind == "text"]
+        images = [(i, x) for i, (kind, x) in enumerate(items) if kind == "image"]
+        decoded = await asyncio.to_thread(
+            lambda: [decode_image(x, f"input[{i}]", s.max_image_bytes) for i, x in images]
+        )
+        lengths = await rt.lengths([[x] for _, x in texts])
+        if (k := next((k for k, n in enumerate(lengths) if n > s.openai_max_tokens), None)) is not None:
+            raise BadRequest(f"input[{texts[k][0]}] has {lengths[k]} tokens, at most {s.openai_max_tokens}", "input")
+
+        t0 = time.time()
+        vectors: list[Matrix] = [np.empty(0, np.float32)] * len(items)
+        strips: dict[int, Matrix] = {}
+        if texts:
+            text_vecs = await rt.text_vectors([x for _, x in texts], task, request, lengths=lengths)
+            for (i, _), vec in zip(texts, text_vecs, strict=True):
+                vectors[i] = unit(np.asarray(vec, np.float32))
+        for (i, _), bands in zip(images, await rt.image_vectors(decoded, chunks, request), strict=True):
+            strips[i] = unit(bands)
+            vectors[i] = unit(strips[i].mean(0))
+        log.info(
+            "v1/embeddings texts=%d images=%d task=%s tokens=%d %.0fms",
+            len(texts),
+            len(images),
+            task,
+            sum(lengths),
+            (time.time() - t0) * 1000,
+        )
+
+        data: list[dict[str, Any]] = []
+        for i, vec in enumerate(vectors):
+            row: dict[str, Any] = {"object": "embedding", "index": i, "embedding": encode_vector(vec, fmt)}
+            if body.get("return_strips") and i in strips:
+                row["strips"] = [encode_vector(x, fmt) for x in strips[i]]
+            data.append(row)
+        return JSONResponse(
+            {
+                "object": "list",
+                "data": data,
+                "model": model,
+                "usage": {"prompt_tokens": sum(lengths), "total_tokens": sum(lengths)},
+            }
+        )
+
+    async def rerank(self, request: Request) -> JSONResponse:
+        body = await self._body(request)
+        if (body.get("model") or LATE) != LATE:
+            raise BadRequest(f"model must be {LATE!r}", "model", 404)
+        query = body.text("query")
+        documents = body.texts("documents", limit=self.rt.settings.max_passages, allow_empty=True)
+        if not documents:
+            raise BadRequest('"documents" must not be empty', "documents")
+        top_n = body.integer("top_n", None, 1)
+        t0 = time.time()
+        scores = await self.rt.rerank(query, documents, "query", request, mean=True)
+        scores = [score if doc.strip() else -1.0 for score, doc in zip(scores, documents, strict=True)]
+        log.info("v1/rerank n=%d %.0fms", len(documents), (time.time() - t0) * 1000)
+        results: list[dict[str, Any]] = []
+        for i in sorted(range(len(scores)), key=lambda i: -scores[i])[:top_n]:
+            row: dict[str, Any] = {"index": i, "relevance_score": round(scores[i], 6)}
+            if body.get("return_documents"):
+                row["document"] = {"text": documents[i]}
+            results.append(row)
+        return JSONResponse({"id": str(uuid.uuid4()), "model": LATE, "results": results})
+
+    async def list_models(self, request: Request) -> JSONResponse:
+        self._authorize(request)
+        now = int(time.time())
+        return JSONResponse(
+            {
+                "object": "list",
+                "data": [
+                    {"id": m, "object": "model", "created": now, "owned_by": "perplexity-ai"} for m in [*MODELS, LATE]
+                ],
+            }
+        )
