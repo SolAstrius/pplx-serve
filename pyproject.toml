@@ -20,7 +20,7 @@ dependencies = [
     "pplx-context-mlx==0.1.2",
     "safetensors>=0.5",
     "starlette>=0.47",
-    "tokenizers>=0.21",
+    "tokenizers>=0.21,<1",  # 1.0 dropped Tokenizer.no_truncation/no_padding
     "uvicorn>=0.35",
 ]
 

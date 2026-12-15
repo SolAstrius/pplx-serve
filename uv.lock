@@ -575,7 +575,7 @@ requires-dist = [
     { name = "pplx-context-mlx", specifier = "==0.1.2" },
     { name = "safetensors", specifier = ">=0.5" },
     { name = "starlette", specifier = ">=0.47" },
-    { name = "tokenizers", specifier = ">=0.21" },
+    { name = "tokenizers", specifier = ">=0.21,<1" },
     { name = "uvicorn", specifier = ">=0.35" },
 ]
 
