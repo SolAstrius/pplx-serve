@@ -8,11 +8,11 @@ from pplx_serve import app as appmod
 class FakeModels:
     dirs = {"context": "c", "late": "l"}
 
-    def query_vectors(self, queries):
-        return [[len(q)] + [0] * 1023 for q in queries]
+    def query_vectors(self, queries, task="query"):
+        return [[len(q) + 100 * (task == "document")] + [0] * 1023 for q in queries]
 
-    def maxsim(self, query, passages):
-        return [float(len(p)) for p in passages]
+    def maxsim(self, query, passages, task="query"):
+        return [float(len(p)) + 100 * (task == "document") for p in passages]
 
 
 @pytest.fixture
@@ -35,11 +35,19 @@ def test_rerank_one_score_per_passage(client):
 
 @pytest.mark.parametrize("path,body", [
     ("/query", {"queries": []}), ("/query", {"queries": ["ok", " "]}), ("/query", {}),
+    ("/query", {"queries": ["q"], "task": "x"}), ("/rerank", {"query": "q", "passages": [], "task": "x"}),
     ("/rerank", {"query": "", "passages": []}), ("/rerank", {"query": "q", "passages": "x"}),
     ("/rerank", {"query": "q", "passages": ["p"] * (appmod.MAX_PASSAGES + 1)}),
 ])
 def test_bad_requests_are_400(client, path, body):
     assert client.post(path, json=body).status_code == 400
+
+
+def test_task_document_reaches_the_models(client):
+    r = client.post("/query", json={"queries": ["ab"], "task": "document"})
+    assert r.json()["embeddings"][0][0] == 102
+    r = client.post("/rerank", json={"query": "q", "passages": ["a"], "task": "document"})
+    assert r.json()["scores"] == [101.0]
 
 
 def test_health(client):

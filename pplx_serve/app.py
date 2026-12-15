@@ -5,6 +5,8 @@
                 model emits it: round(tanh(x) * 127), the quantization of the stored document vectors.
   POST /rerank  {"query": str, "passages": [str]}  -> {"scores": [float, ...]}
                 pplx-embed-v2-late-0.6b MaxSim: for each query token the best passage token, summed.
+  Both take "task": "query" (default, the "[Q] " prefix) or "document" ("[D] "), for a searched
+                text that is itself a passage.
   POST /highlight {"query": str, "passages": [str]} -> {"spans": [[[start, end, weight], ...], ...]}
                 the late-interaction alignment: for each query token its best passage token; the
                 passage tokens chosen, as character spans with the cosine that chose them (0-1).
@@ -78,9 +80,13 @@ class Models:
         self.doc_cache: dict[str, np.ndarray] = {}
         log.info("models loaded in %.1fs", time.time() - t)
 
-    def query_vectors(self, queries: list[str]) -> list[list[int]]:
-        with tracer.start_as_current_span("pplx.encode_queries", attributes={"pplx.texts": len(queries)}):
-            out = self.context.encode_queries([[q] for q in queries])
+    def query_vectors(self, queries: list[str], task: str = "query") -> list[list[int]]:
+        """One vector per text. task "document" encodes each as a one-chunk document, the way the
+        index was made, for a text that is itself a passage rather than a question."""
+        with tracer.start_as_current_span("pplx.encode_queries", attributes={
+                "pplx.texts": len(queries), "pplx.task": task}):
+            encode = self.context.encode if task == "document" else self.context.encode_queries
+            out = encode([[q] for q in queries])
             return [np.asarray(row[0]).astype(int).tolist() for row in out]
 
     def window_lengths(self, windows: list[list[str]]) -> list[int]:
@@ -225,9 +231,10 @@ class Models:
                 out.append([t for t in (_trim(p, a, b, w) for a, b, w in spans) if t])
             return out
 
-    def maxsim(self, query: str, passages: list[str]) -> list[float]:
-        with tracer.start_as_current_span("pplx.maxsim", attributes={"pplx.passages": len(passages)}) as span:
-            q = self._tokens(query, "query")
+    def maxsim(self, query: str, passages: list[str], task: str = "query") -> list[float]:
+        with tracer.start_as_current_span("pplx.maxsim", attributes={
+                "pplx.passages": len(passages), "pplx.task": task}) as span:
+            q = self._tokens(query, task)
             span.set_attribute("pplx.batched", self._warm(passages))
             scores, hits, doc_tokens = [], 0, 0
             for p in passages:
@@ -296,14 +303,20 @@ def _bad(msg: str) -> JSONResponse:
     return JSONResponse({"error": msg}, status_code=400)
 
 
+TASKS = ("query", "document")   # how the searched text itself is encoded
+
+
 async def query(request: Request) -> JSONResponse:
     body = await request.json()
     queries = body.get("queries")
     if not isinstance(queries, list) or not queries or not all(isinstance(q, str) and q.strip() for q in queries):
         return _bad('"queries" must be a non-empty list of non-empty strings')
+    task = body.get("task", "query")
+    if task not in TASKS:
+        return _bad('"task" must be "query" or "document"')
     t = time.time()
-    vecs = await on_gpu(models().query_vectors, queries)
-    log.info("query n=%d %.0fms", len(queries), (time.time() - t) * 1000)
+    vecs = await on_gpu(models().query_vectors, queries, task)
+    log.info("query n=%d task=%s %.0fms", len(queries), task, (time.time() - t) * 1000)
     return JSONResponse({"embeddings": vecs})
 
 
@@ -316,8 +329,11 @@ async def rerank(request: Request) -> JSONResponse:
         return _bad('"passages" must be a list of strings')
     if len(passages) > MAX_PASSAGES:
         return _bad(f"at most {MAX_PASSAGES} passages per request")
+    task = body.get("task", "query")
+    if task not in TASKS:
+        return _bad('"task" must be "query" or "document"')
     t = time.time()
-    scores = await on_gpu(models().maxsim, q, [p or " " for p in passages])
+    scores = await on_gpu(models().maxsim, q, [p or " " for p in passages], task)
     log.info("rerank n=%d %.0fms", len(passages), (time.time() - t) * 1000)
     return JSONResponse({"scores": scores})
 

@@ -9,6 +9,9 @@ pplx-embed-v2 models as MLX ports on the GPU.
 | `POST /rerank` `{"query", "passages"}` → `{"scores"}` | pplx-embed-v2-late-0.6b MaxSim | ~2.2 s for 80 passages |
 | `GET /health` | | |
 
+`/query` and `/rerank` take `"task"`: `"query"` (default, the `[Q] ` prefix) or `"document"`, for a searched
+text that is itself a passage: it is encoded as the index's passages were.
+
 All model calls run on one thread: MLX binds its GPU stream to the thread that made it.
 
 Runs as the launchd user agent `ink.astrius.pplx-serve` (nix-darwin flake), bound to the Mac's AWG
