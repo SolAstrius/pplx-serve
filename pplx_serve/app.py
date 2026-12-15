@@ -18,6 +18,7 @@
                 padded tokens, longest first; each batch is its own turn on the model thread, so a
                 search waits for one batch at most, not for a whole book.
   GET  /health  -> {"ok": true, "models": {...}}
+  POST /v1/embeddings, GET /v1/models: the OpenAI embeddings API over the context model (openai_api.py)
 
 With PPLX_INDEXER_URL set it is also an index worker for indexing-svc (worker.py).
   GET/POST /worker  its power policy ({"enabled", "on_battery", "battery_floor"}) and state
@@ -56,6 +57,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from . import openai_api
 from .gpu import BULK, QUERY, RANK, GpuQueue
 from .stopwords import STOP
 
@@ -513,7 +515,10 @@ def create_app() -> Starlette:
         Route("/documents", documents, methods=["POST"]),
         Route("/worker", worker_status, methods=["GET", "POST"]),
         Route("/health", health, methods=["GET"]),
+        Route("/v1/embeddings", openai_api.embeddings, methods=["POST"]),
+        Route("/v1/models", openai_api.list_models, methods=["GET"]),
     ])
+    openai_api.server = sys.modules[__name__]
     _init_tracing(app)
     return app
 
