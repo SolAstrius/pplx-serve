@@ -11,6 +11,9 @@ class FakeModels:
     def query_vectors(self, queries, task="query"):
         return [[len(q) + 100 * (task == "document")] + [0] * 1023 for q in queries]
 
+    def warm(self, texts):
+        return len(texts)
+
     def maxsim(self, query, passages, task="query"):
         return [float(len(p)) + 100 * (task == "document") for p in passages]
 
@@ -59,3 +62,9 @@ def test_highlight_one_span_list_per_passage(client, monkeypatch):
     r = client.post("/highlight", json={"query": "q", "passages": ["ab", "cd"]})
     assert r.status_code == 200 and r.json()["spans"] == [[[0, 1, 0.9]], [[0, 1, 0.9]]]
     assert client.post("/highlight", json={"query": "", "passages": []}).status_code == 400
+
+
+def test_a_turn_is_bounded_by_count_and_by_text():
+    assert [len(t) for t in appmod.turns(["x" * 100] * 120)] == [50, 50, 20]
+    assert [len(t) for t in appmod.turns(["x" * 20_000] * 3)] == [1, 1, 1]
+    assert appmod.turns([]) == []

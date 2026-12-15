@@ -23,7 +23,10 @@ With PPLX_INDEXER_URL set it is also an index worker for indexing-svc (worker.py
 
 Both models are MLX ports run on the GPU, on one dedicated thread: MLX ties its GPU stream to the
 thread that created it, and one GPU gains nothing from concurrent graphs. Requests queue for that
-thread; the HTTP side stays responsive while they wait.
+thread by what waits on them (gpu.py): query vectors first, then rerank and highlight, then documents.
+Long work takes several turns (a rerank encodes its passages 50 at a time), so a search that arrives
+during another's rerank gets its vector within one turn. A request whose caller has gone is dropped
+from the queue: search-svc gives up after 20 s, and work nobody reads only delayed the next search.
 
 Configuration (environment):
   PPLX_CONTEXT_DIR  directory of the MLX pplx-embed-v2-context-0.6b weights
@@ -44,7 +47,6 @@ import os
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from opentelemetry import trace
@@ -53,6 +55,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .gpu import BULK, QUERY, RANK, GpuQueue
 from .stopwords import STOP
 
 log = logging.getLogger("pplx-serve")
@@ -139,7 +142,7 @@ class Models:
                 out[k] = emb[r, :n][feats[k]["output_mask"][0]].astype(np.float32)
         return out  # type: ignore[return-value]
 
-    def _warm(self, texts: list[str]) -> int:
+    def warm(self, texts: list[str]) -> int:
         """Put every text's token vectors in the cache, encoding the missing ones in batches."""
         missing = list(dict.fromkeys(t for t in texts if t not in self.doc_cache))
         if missing:
@@ -235,7 +238,7 @@ class Models:
         with tracer.start_as_current_span("pplx.maxsim", attributes={
                 "pplx.passages": len(passages), "pplx.task": task}) as span:
             q = self._tokens(query, task)
-            span.set_attribute("pplx.batched", self._warm(passages))
+            span.set_attribute("pplx.batched", self.warm(passages))
             scores, hits, doc_tokens = [], 0, 0
             for p in passages:
                 d, cached = self._doc_tokens(p)
@@ -268,7 +271,22 @@ def _trim(text: str, a: int, b: int, w: float) -> list | None:
 
 
 MODELS: Models | None = None
-GPU = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")   # the one thread that touches MLX
+GPU = GpuQueue()   # the one thread that touches MLX
+RERANK_TURN = int(os.environ.get("PPLX_RERANK_TURN", "50"))   # passages encoded per turn of a rerank
+TURN_CHARS = int(os.environ.get("PPLX_TURN_CHARS", "30000"))   # and their text: a turn cannot be interrupted
+
+
+def turns(texts: list[str]) -> list[list[str]]:
+    """The texts in turns of at most RERANK_TURN passages and TURN_CHARS characters, one at least."""
+    out: list[list[str]] = []
+    size = 0
+    for t in texts:
+        if not out or len(out[-1]) >= RERANK_TURN or size + len(t) > TURN_CHARS:
+            out.append([])
+            size = 0
+        out[-1].append(t)
+        size += len(t)
+    return out
 
 
 def _load() -> Models:
@@ -279,10 +297,28 @@ def _load() -> Models:
 
 
 def models() -> Models:
-    return GPU.submit(_load).result()
+    # Loaded before the first request (main), so a handler never waits here: waiting on the GPU
+    # thread from the event loop froze every other request until that thread was free.
+    return MODELS or GPU.submit(_load, priority=QUERY).result()
 
 
-async def on_gpu(fn, *args):
+class CallerGone(Exception):
+    """The client closed the connection; what it asked for is not worth a turn."""
+
+
+async def for_caller(request: Request, priority: int, fn, *args, ticket: int | None = None):
+    """on_gpu, given up when the request's client disconnects before the work starts."""
+    if await request.is_disconnected():
+        raise CallerGone
+    work = asyncio.create_task(on_gpu(fn, *args, priority=priority, ticket=ticket))
+    while not (await asyncio.wait({work}, timeout=0.5))[0]:
+        if await request.is_disconnected():
+            work.cancel()
+            raise CallerGone
+    return work.result()
+
+
+async def on_gpu(fn, *args, priority: int = BULK, ticket: int | None = None):
     """Run on the MLX thread, inside the caller's span; the span records the time spent queued."""
     ctx = trace.set_span_in_context(trace.get_current_span())
     queued = time.monotonic()
@@ -296,7 +332,7 @@ async def on_gpu(fn, *args):
         finally:
             otel_context.detach(token)
 
-    return await asyncio.get_running_loop().run_in_executor(GPU, run)
+    return await asyncio.wrap_future(GPU.submit(run, priority=priority, ticket=ticket))
 
 
 def _bad(msg: str) -> JSONResponse:
@@ -315,7 +351,7 @@ async def query(request: Request) -> JSONResponse:
     if task not in TASKS:
         return _bad('"task" must be "query" or "document"')
     t = time.time()
-    vecs = await on_gpu(models().query_vectors, queries, task)
+    vecs = await for_caller(request, QUERY, models().query_vectors, queries, task)
     log.info("query n=%d task=%s %.0fms", len(queries), task, (time.time() - t) * 1000)
     return JSONResponse({"embeddings": vecs})
 
@@ -333,7 +369,11 @@ async def rerank(request: Request) -> JSONResponse:
     if task not in TASKS:
         return _bad('"task" must be "query" or "document"')
     t = time.time()
-    scores = await on_gpu(models().maxsim, q, [p or " " for p in passages], task)
+    m, passages = models(), [p or " " for p in passages]
+    place = GPU.ticket()
+    for part in turns(list(dict.fromkeys(passages))):
+        await for_caller(request, RANK, m.warm, part, ticket=place)
+    scores = await for_caller(request, RANK, m.maxsim, q, passages, task, ticket=place)
     log.info("rerank n=%d %.0fms", len(passages), (time.time() - t) * 1000)
     return JSONResponse({"scores": scores})
 
@@ -347,7 +387,7 @@ async def highlight(request: Request) -> JSONResponse:
         return _bad('"passages" must be a list of strings')
     if len(passages) > MAX_PASSAGES:
         return _bad(f"at most {MAX_PASSAGES} passages per request")
-    spans = await on_gpu(models().highlight, q, [p or " " for p in passages])
+    spans = await for_caller(request, RANK, models().highlight, q, [p or " " for p in passages])
     return JSONResponse({"spans": spans})
 
 
@@ -435,7 +475,11 @@ async def lifespan(app: Starlette):
 
 
 def create_app() -> Starlette:
-    app = Starlette(lifespan=lifespan, routes=[
+    async def gone(request: Request, exc: Exception) -> JSONResponse:
+        log.info("%s: the caller left before its turn", request.url.path)
+        return JSONResponse({"error": "client closed the request"}, status_code=499)
+
+    app = Starlette(lifespan=lifespan, exception_handlers={CallerGone: gone}, routes=[
         Route("/query", query, methods=["POST"]),
         Route("/rerank", rerank, methods=["POST"]),
         Route("/highlight", highlight, methods=["POST"]),
