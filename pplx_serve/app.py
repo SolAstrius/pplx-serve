@@ -10,7 +10,8 @@
   POST /highlight {"query": str, "passages": [str]} -> {"spans": [[[start, end, weight], ...], ...]}
                 the late-interaction alignment: for each query token its best passage token; the
                 passage tokens chosen, as character spans with the cosine that chose them (0-1).
-  POST /documents {"windows": [[chunk, ...], ...]} -> {"embeddings": [[[int x 1024] per chunk], ...], "model": str}
+  POST /documents {"windows": [[chunk, ...], ...], "model"?} -> {"embeddings": [[[int x 1024] per chunk], ...], "model": str}
+                  "model": the base (default) or an adapter's full name, as /health lists them
                 pplx-embed-v2-context-0.6b's document path: each window is one document, "[D] " + chunks
                 joined by "<|chunk_sep|>", one int8 vector per chunk (round(tanh(x) * 127)), as the bulk
                 run (pplx-embed) made the stored vectors. Windows are batched under PPLX_DOC_BATCH_TOKENS
@@ -80,6 +81,9 @@ class Models:
         self.processor = Processor(late_dir)
         self.late = Encoder(late_dir, "float16", None)
         self.dirs = {"context": context_dir, "late": late_dir}
+        from .adapters import load_all
+        self.adapters = load_all(os.environ.get("PPLX_ADAPTERS_DIR") or os.path.join(os.path.dirname(context_dir), "adapters"),
+                                 CONTEXT_MODEL, self.context.model)
         self.doc_cache: dict[str, np.ndarray] = {}
         log.info("models loaded in %.1fs", time.time() - t)
 
@@ -99,11 +103,15 @@ class Models:
         enc = tk._tokenizer.encode_batch([prefix + marker.join(w) for w in windows])
         return [len(e.ids) for e in enc]
 
-    def document_vectors(self, windows: list[list[str]]) -> list[np.ndarray]:
-        """One int8-valued (chunks, 1024) array per window; the caller sizes the batch."""
+    def document_vectors(self, windows: list[list[str]], model: str = CONTEXT_MODEL) -> list[np.ndarray]:
+        """One int8-valued (chunks, 1024) array per window; the caller sizes the batch. `model` is the
+        base or one of self.adapters, which is on for this call only."""
         with tracer.start_as_current_span("pplx.encode_documents", attributes={
-                "pplx.windows": len(windows), "pplx.chunks": sum(map(len, windows))}):
-            return self.context.encode(windows, batch_size=len(windows))
+                "pplx.windows": len(windows), "pplx.chunks": sum(map(len, windows)), "pplx.model": model}):
+            if model == CONTEXT_MODEL:
+                return self.context.encode(windows, batch_size=len(windows))
+            with self.adapters[model].on(self.context.model):
+                return self.context.encode(windows, batch_size=len(windows))
 
     def _tokens(self, text: str, task: str) -> np.ndarray:
         b = self.processor(text, task)
@@ -406,6 +414,7 @@ def plan_batches(lengths: list[int], max_tokens: int) -> list[list[int]]:
 async def documents(request: Request) -> JSONResponse:
     body = await request.json()
     windows = body.get("windows")
+    model = body.get("model", CONTEXT_MODEL)
     if (not isinstance(windows, list) or not windows
             or not all(isinstance(w, list) and w and all(isinstance(c, str) and c.strip() for c in w) for w in windows)):
         return _bad('"windows" must be a non-empty list of non-empty lists of non-empty strings')
@@ -413,15 +422,17 @@ async def documents(request: Request) -> JSONResponse:
         return _bad(f"at most {MAX_WINDOWS} windows per request")
     t = time.time()
     m = models()
+    if model != CONTEXT_MODEL and model not in m.adapters:
+        return _bad(f'"model" must be one of {[CONTEXT_MODEL, *m.adapters]}')
     lengths = await on_gpu(m.window_lengths, windows)
     out: list[list[list[int]] | None] = [None] * len(windows)
     for batch in plan_batches(lengths, DOC_BATCH_TOKENS):
-        vecs = await on_gpu(m.document_vectors, [windows[i] for i in batch])
+        vecs = await on_gpu(m.document_vectors, [windows[i] for i in batch], model)
         for i, v in zip(batch, vecs, strict=True):
             out[i] = np.asarray(v).astype(int).tolist()
     log.info("documents windows=%d chunks=%d tokens=%d %.0fms", len(windows), sum(map(len, windows)),
              sum(lengths), (time.time() - t) * 1000)
-    return JSONResponse({"embeddings": out, "model": CONTEXT_MODEL, "tokens": sum(lengths)})
+    return JSONResponse({"embeddings": out, "model": model, "tokens": sum(lengths)})
 
 
 async def worker_status(request: Request) -> JSONResponse:
@@ -439,7 +450,7 @@ async def worker_status(request: Request) -> JSONResponse:
 
 
 async def health(request: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "models": models().dirs})
+    return JSONResponse({"ok": True, "models": models().dirs, "context_models": [CONTEXT_MODEL, *models().adapters]})
 
 
 def _init_tracing(app: Starlette) -> None:

@@ -111,11 +111,12 @@ STATE = {"working": False, "reason": "starting", "last_lease": None}
 
 
 async def run(on_gpu, models, plan_batches, model_name: str, batch_tokens: int) -> None:
+    loaded = await on_gpu(models)
     url = os.environ["PPLX_INDEXER_URL"].rstrip("/")
     token_file = os.path.expanduser(os.environ.get("PPLX_INDEXER_TOKEN_FILE", "~/.config/pplx-serve/indexer-token"))
     name = os.environ.get("PPLX_WORKER_NAME") or socket.gethostname().split(".")[0]
     want = {
-        "worker": name, "model": model_name,
+        "worker": name, "model": model_name, "models": [model_name, *loaded.adapters],
         "max_windows": _env_int("PPLX_WORKER_MAX_WINDOWS", 32),
         "max_tokens": _env_int("PPLX_WORKER_MAX_TOKENS", 49152),
         "max_job_chunks": _env_int("PPLX_WORKER_MAX_JOB_CHUNKS", 20000),
@@ -166,7 +167,7 @@ async def _lease(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models, p
                 log.info("lease %s: stopping, %s; handing back the rest", lid[:8], why)
                 STATE.update(working=False, reason=why)
                 break
-            vecs = await on_gpu(m.document_vectors, [windows[i]["chunks"] for i in batch])
+            vecs = await on_gpu(m.document_vectors, [windows[i]["chunks"] for i in batch], lease["model"])
             items = [{"job_id": windows[i]["job_id"], "window_index": windows[i]["window_index"],
                       "vectors": base64.b64encode(np.asarray(v).astype(np.int8).tobytes()).decode()}
                      for i, v in zip(batch, vecs, strict=True)]
@@ -177,8 +178,8 @@ async def _lease(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models, p
             if out["refused"] and not out["accepted"]:
                 log.warning("lease %s: refused %s; dropping it", lid, out["refused"][:2])
                 break
-        log.info("lease %s: %d/%d windows, %d tokens, %.1fs", lid[:8], sent, len(windows), sum(lengths),
-                 time.time() - t)
+        log.info("lease %s: %d/%d windows, %d tokens, %.1fs%s", lid[:8], sent, len(windows), sum(lengths),
+                 time.time() - t, f", {lease['model'].partition('+')[2]}" if "+" in lease["model"] else "")
     finally:
         STATE["working"] = False
         await c.post(f"/work/leases/{lid}/release")

@@ -6,6 +6,7 @@ from pplx_serve import app as appmod
 
 
 class FakeModels:
+    adapters: dict = {}
     dirs = {"context": "c", "late": "l"}
 
     def query_vectors(self, queries, task="query"):
@@ -54,7 +55,8 @@ def test_task_document_reaches_the_models(client):
 
 
 def test_health(client):
-    assert client.get("/health").json() == {"ok": True, "models": {"context": "c", "late": "l"}}
+    assert client.get("/health").json() == {
+        "ok": True, "models": {"context": "c", "late": "l"}, "context_models": [appmod.CONTEXT_MODEL]}
 
 
 def test_highlight_one_span_list_per_passage(client, monkeypatch):
