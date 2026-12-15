@@ -87,14 +87,28 @@ class Models:
         self.doc_cache: dict[str, np.ndarray] = {}
         log.info("models loaded in %.1fs", time.time() - t)
 
+    def adapter_for(self, text: str, task: str = "query") -> str | None:
+        """The adapter whose language this text is in, or None for the base model."""
+        from . import egyptian
+        name = next((n for n in self.adapters if "+lora:egy-translit@" in n), None)
+        return name if name and (egyptian.mostly if task == "document" else egyptian.question)(text) else None
+
     def query_vectors(self, queries: list[str], task: str = "query") -> list[list[int]]:
         """One vector per text. task "document" encodes each as a one-chunk document, the way the
-        index was made, for a text that is itself a passage rather than a question."""
+        index was made, for a text that is itself a passage rather than a question. A text in an
+        adapter's language goes through the adapter, as the passages in that language did."""
         with tracer.start_as_current_span("pplx.encode_queries", attributes={
-                "pplx.texts": len(queries), "pplx.task": task}):
+                "pplx.texts": len(queries), "pplx.task": task}) as span:
             encode = self.context.encode if task == "document" else self.context.encode_queries
-            out = encode([[q] for q in queries])
-            return [np.asarray(row[0]).astype(int).tolist() for row in out]
+            models = [self.adapter_for(q, task) for q in queries]
+            out: list = [None] * len(queries)
+            for m in dict.fromkeys(models):
+                mine = [i for i, x in enumerate(models) if x == m]
+                with self.adapters[m].on(self.context.model) if m else contextlib.nullcontext():
+                    for i, row in zip(mine, encode([[queries[i]] for i in mine]), strict=True):
+                        out[i] = np.asarray(row[0]).astype(int).tolist()
+            span.set_attribute("pplx.adapted", sum(m is not None for m in models))
+            return out
 
     def window_lengths(self, windows: list[list[str]]) -> list[int]:
         """Tokens of each window as the document path lays it out (prefix and separators included)."""
@@ -382,8 +396,10 @@ async def rerank(request: Request) -> JSONResponse:
     for part in turns(list(dict.fromkeys(passages))):
         await for_caller(request, RANK, m.warm, part, ticket=place)
     scores = await for_caller(request, RANK, m.maxsim, q, passages, task, ticket=place)
+    # The late model has no adapters: a passage in an adapter's language gets a score that means nothing.
+    unread = await asyncio.to_thread(lambda: [i for i, p in enumerate(passages) if m.adapter_for(p, "document")])
     log.info("rerank n=%d %.0fms", len(passages), (time.time() - t) * 1000)
-    return JSONResponse({"scores": scores})
+    return JSONResponse({"scores": scores, "unread": unread})
 
 
 async def highlight(request: Request) -> JSONResponse:

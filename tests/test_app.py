@@ -7,6 +7,9 @@ from pplx_serve import app as appmod
 
 class FakeModels:
     adapters: dict = {}
+
+    def adapter_for(self, text, task="query"):
+        return "egy" if text.startswith("EGY") else None
     dirs = {"context": "c", "late": "l"}
 
     def query_vectors(self, queries, task="query"):
