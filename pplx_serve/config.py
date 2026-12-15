@@ -29,7 +29,7 @@ class WorkerSettings:
     policy_file: Path
     max_windows: int = 32
     max_tokens: int = 49152
-    max_job_chunks: int = 20000
+    max_job_chunks: int | None = None  # None: any size (leases are windows, never a whole book)
     idle_s: int = 60
     on_battery: bool = False
     battery_floor: int = 15
@@ -75,7 +75,7 @@ class Settings:
                 policy_file=path("PPLX_WORKER_POLICY_FILE", "~/.config/pplx-serve/worker.json"),
                 max_windows=num("PPLX_WORKER_MAX_WINDOWS", 32),
                 max_tokens=num("PPLX_WORKER_MAX_TOKENS", 49152),
-                max_job_chunks=num("PPLX_WORKER_MAX_JOB_CHUNKS", 20000),
+                max_job_chunks=num("PPLX_WORKER_MAX_JOB_CHUNKS", 0) or None,
                 idle_s=num("PPLX_WORKER_IDLE_S", 60),
                 on_battery=env.get("PPLX_WORKER_ON_BATTERY") == "1",
                 battery_floor=num("PPLX_WORKER_BATTERY_FLOOR", 15),

@@ -138,7 +138,7 @@ on AC the worker works whenever it is enabled; on battery only with `on_battery`
 | `PPLX_WORKER_POLICY_FILE` | `~/.config/pplx-serve/worker.json` | power policy |
 | `PPLX_WORKER_ON_BATTERY`, `PPLX_WORKER_BATTERY_FLOOR` | off, 15 | policy defaults |
 | `PPLX_WORKER_MAX_WINDOWS`, `PPLX_WORKER_MAX_TOKENS` | 32, 49152 | size of a lease |
-| `PPLX_WORKER_MAX_JOB_CHUNKS` | 20000 | documents larger than this are left to other workers |
+| `PPLX_WORKER_MAX_JOB_CHUNKS` | none | documents larger than this are left to other workers; unset or 0 takes any size. Leases are windows, so size costs nothing; the indexer already serves small documents first. A cap with no other worker running leaves big documents in `ready` forever |
 | `PPLX_WORKER_IDLE_S` | 60 | wait between asks when there is no work |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | | OTLP/HTTP traces; spans continue the caller's `traceparent` |
 

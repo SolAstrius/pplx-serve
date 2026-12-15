@@ -91,7 +91,7 @@ in
       type = types.attrsOf types.str;
       default = { };
       example = {
-        PPLX_WORKER_MAX_JOB_CHUNKS = "50000";
+        PPLX_WORKER_MAX_WINDOWS = "64";
       };
       description = "Further PPLX_* settings (see the README).";
     };
