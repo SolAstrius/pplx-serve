@@ -11,6 +11,9 @@ so a search waits behind one batch (about a second), never behind a book.
   PPLX_WORKER_MAX_TOKENS    tokens per lease (default 49152)
   PPLX_WORKER_MAX_JOB_CHUNKS  leave documents larger than this to other workers (default 20000)
   PPLX_WORKER_IDLE_S        wait between asks when there is nothing (default 60)
+
+With no windows to embed it books names (`texts` leases): short strings embedded with the query
+path, since names are compared name to name.
   PPLX_WORKER_POLICY_FILE   the power policy (default ~/.config/pplx-serve/worker.json)
 
 Power policy, read before every lease and every batch, so a change takes effect within a
@@ -134,7 +137,13 @@ async def run(on_gpu, models, plan_batches, model_name: str, batch_tokens: int) 
                         continue
                     r = await c.post("/work/book", json=want)
                     if r.status_code == 204:
-                        await asyncio.sleep(idle)
+                        # no windows: embed names (short texts, query path) if there are any
+                        t = await c.post("/work/texts/book", json={**want, "max_texts": 512})
+                        if t.status_code == 204:
+                            await asyncio.sleep(idle)
+                            continue
+                        t.raise_for_status()
+                        await _texts(c, t.json(), name, on_gpu, models)
                         continue
                     r.raise_for_status()
                     await _lease(c, r.json(), name, on_gpu, models, plan_batches, batch_tokens)
@@ -173,3 +182,27 @@ async def _lease(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models, p
     finally:
         STATE["working"] = False
         await c.post(f"/work/leases/{lid}/release")
+
+
+async def _texts(c: httpx.AsyncClient, lease: dict, name: str, on_gpu, models) -> None:
+    """Embed a lease of short texts (names) with the query path and send the vectors back."""
+    lid, texts = lease["lease_id"], lease["texts"]
+    t = time.time()
+    m = await on_gpu(models)
+    sent = 0
+    try:
+        for i in range(0, len(texts), 128):
+            part = texts[i:i + 128]
+            ok, why = await asyncio.to_thread(may_work)
+            if not ok:
+                STATE.update(working=False, reason=why)
+                break
+            vecs = await on_gpu(m.query_vectors, [x["text"] for x in part])
+            items = [{"id": x["id"], "vector": base64.b64encode(np.asarray(v, dtype=np.int8).tobytes()).decode()}
+                     for x, v in zip(part, vecs, strict=True)]
+            r = await c.post(f"/work/texts/{lid}/vectors", json={"worker": name, "items": items})
+            r.raise_for_status()
+            sent += r.json()["accepted"]
+        log.info("texts %s: %d/%d names, %.1fs", lid[:8], sent, len(texts), time.time() - t)
+    finally:
+        await c.post(f"/work/texts/{lid}/release")
