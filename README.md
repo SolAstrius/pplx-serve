@@ -118,7 +118,7 @@ on AC the worker works whenever it is enabled; on battery only with `on_battery`
 
 | variable | default | |
 |---|---|---|
-| `PPLX_HOST`, `PPLX_PORT` | `127.0.0.1`, `8711` | listen address |
+| `PPLX_HOST`, `PPLX_PORT` | `127.0.0.1`, `8711` | listen addresses, comma-separated: each one that is up; one coming up later restarts the process (exit 75) |
 | `PPLX_CONTEXT_DIR` | Hugging Face `perplexity-ai/pplx-embed-v2-context-0.6b@91073e9a1fa6` | context weights |
 | `PPLX_LATE_DIR` | Hugging Face `Nurymanau/pplx-embed-v2-late-0.6b-MLX@5cb121dd72cb`, `weights/base-fp16` | late weights (MLX) |
 | `PPLX_ADAPTERS_DIR` | `adapters` beside the context weights | LoRA adapters of the context model |

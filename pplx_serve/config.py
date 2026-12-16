@@ -37,7 +37,7 @@ class WorkerSettings:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    host: str = "127.0.0.1"
+    hosts: tuple[str, ...] = ("127.0.0.1",)  # listen on each of these that is up; see app.Listener
     port: int = 8711
     context_dir: str | None = None  # None: CONTEXT_REPO at CONTEXT_REVISION
     late_dir: str | None = None  # None: LATE_REPO at LATE_REVISION, LATE_SUBFOLDER
@@ -82,7 +82,7 @@ class Settings:
             )
         d = cls()
         return cls(
-            host=env.get("PPLX_HOST", d.host),
+            hosts=tuple(h.strip() for h in env.get("PPLX_HOST", ",".join(d.hosts)).split(",") if h.strip()),
             port=num("PPLX_PORT", d.port),
             context_dir=env.get("PPLX_CONTEXT_DIR") or None,
             late_dir=env.get("PPLX_LATE_DIR") or None,

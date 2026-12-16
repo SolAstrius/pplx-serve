@@ -28,9 +28,14 @@ in
     };
 
     host = mkOption {
-      type = types.str;
+      type = types.either types.str (types.listOf types.str);
       default = "127.0.0.1";
-      description = "Address to listen on. Anything but loopback is reachable by others: set apiKey for /v1.";
+      example = [ "10.0.1.19" "10.0.2.23" ];
+      description = ''
+        Address, or list of addresses, to listen on: each one that is up (several VPNs, whichever is
+        connected). One that comes up later restarts the service. Anything but loopback is reachable by
+        others: set apiKey for /v1.
+      '';
     };
 
     port = mkOption {
@@ -109,7 +114,7 @@ in
       Label = "ink.astrius.pplx-serve";
       ProgramArguments = [ (lib.getExe cfg.package) ];
       EnvironmentVariables = {
-        PPLX_HOST = cfg.host;
+        PPLX_HOST = lib.concatStringsSep "," (lib.toList cfg.host);
         PPLX_PORT = toString cfg.port;
       }
       // optionalEnv "PPLX_CONTEXT_DIR" cfg.contextDir
@@ -123,7 +128,7 @@ in
       // cfg.environment;
       KeepAlive = true;
       RunAtLoad = true;
-      # A bind to an address that is not up yet (a VPN's) fails; launchd retries.
+      # With none of the addresses up the process exits, and on a new one it restarts; launchd retries.
       ThrottleInterval = 30;
     }
     // lib.optionalAttrs (cfg.logFile != null) {
