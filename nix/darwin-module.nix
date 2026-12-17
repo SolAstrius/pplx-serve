@@ -22,8 +22,12 @@ in
 
     package = mkOption {
       type = types.package;
-      default = flake.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "pplx-serve.packages.\${system}.default";
+      default =
+        let
+          p = flake.packages.${pkgs.stdenv.hostPlatform.system};
+        in
+        if cfg.indexer.ocr.recognizers != [ ] then p.pplx-serve-ocr else p.default;
+      defaultText = lib.literalExpression "pplx-serve.packages.\${system}.default (pplx-serve-ocr with OCR)";
       description = "The pplx-serve package.";
     };
 
@@ -90,6 +94,26 @@ in
         default = false;
         description = "Default for working on battery; the policy file (POST /worker) overrides it.";
       };
+      ocr = {
+        recognizers = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [
+            "paddleocr-vl-1.8"
+            "paddleocr-vl-1.8+kraken:cllg-polytonic-26.11"
+          ];
+          description = ''
+            OCR recognizers the worker offers the indexer; empty: no OCR. Any entry switches the default
+            package to the one built with the `ocr` extra.
+          '';
+        };
+        krakenModel = mkOption {
+          type = types.path;
+          default = flake.packages.${pkgs.stdenv.hostPlatform.system}.krakenCllg;
+          defaultText = lib.literalExpression "pplx-serve.packages.\${system}.krakenCllg";
+          description = "Weights of the Kraken recognizer behind `+kraken:cllg-polytonic-26.11`.";
+        };
+      };
     };
 
     environment = mkOption {
@@ -125,6 +149,10 @@ in
       // optionalEnv "PPLX_INDEXER_TOKEN_FILE" cfg.indexer.tokenFile
       // optionalEnv "PPLX_WORKER_NAME" cfg.indexer.workerName
       // lib.optionalAttrs cfg.indexer.onBattery { PPLX_WORKER_ON_BATTERY = "1"; }
+      // lib.optionalAttrs (cfg.indexer.ocr.recognizers != [ ]) {
+        PPLX_OCR_RECOGNIZERS = lib.concatStringsSep "," cfg.indexer.ocr.recognizers;
+        PPLX_OCR_KRAKEN_MODEL = toString cfg.indexer.ocr.krakenModel;
+      }
       // cfg.environment;
       KeepAlive = true;
       RunAtLoad = true;

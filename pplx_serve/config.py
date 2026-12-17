@@ -33,6 +33,10 @@ class WorkerSettings:
     idle_s: int = 60
     on_battery: bool = False
     battery_floor: int = 15
+    # OCR recognizers this machine offers (ocr.py); empty = no OCR. Needs the `ocr` extra.
+    ocr_recognizers: tuple[str, ...] = ()
+    ocr_kraken_model: Path | None = None  # the CLLG polytonic Greek weights (.safetensors)
+    ocr_max_pages: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +83,9 @@ class Settings:
                 idle_s=num("PPLX_WORKER_IDLE_S", 60),
                 on_battery=env.get("PPLX_WORKER_ON_BATTERY") == "1",
                 battery_floor=num("PPLX_WORKER_BATTERY_FLOOR", 15),
+                ocr_recognizers=tuple(r.strip() for r in env.get("PPLX_OCR_RECOGNIZERS", "").split(",") if r.strip()),
+                ocr_kraken_model=path("PPLX_OCR_KRAKEN_MODEL", "") if env.get("PPLX_OCR_KRAKEN_MODEL") else None,
+                ocr_max_pages=num("PPLX_OCR_MAX_PAGES", 2),
             )
         d = cls()
         return cls(

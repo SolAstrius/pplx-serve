@@ -113,6 +113,11 @@ class IndexWorker:
         self.rt, self.settings = runtime, settings
         self.policy = PowerPolicy(settings)
         self.state: dict[str, Any] = {"working": False, "reason": "starting", "last_lease": None}
+        self.ocr: Any = None
+        if settings.ocr_recognizers:
+            from .ocr import Recognizers  # noqa: PLC0415 - the optional `ocr` extra
+
+            self.ocr = Recognizers(runtime.gpu, settings.ocr_recognizers, settings.ocr_kraken_model)
 
     def status(self) -> dict[str, Any]:
         ok, why = self.policy.may_work()
@@ -171,6 +176,14 @@ class IndexWorker:
                 r.raise_for_status()
                 await self._windows(client, r.json())
                 continue
+            if self.ocr is not None:
+                o = await client.post("/work/ocr/book", json={
+                    "worker": self.settings.name, "recognizers": self.ocr.names,
+                    "max_pages": self.settings.ocr_max_pages, "info": offer["info"]})
+                if o.status_code != 204:
+                    o.raise_for_status()
+                    await self._ocr_pages(client, o.json())
+                    continue
             t = await client.post("/work/texts/book", json={**offer, "max_texts": 512})
             if t.status_code == 204:
                 await asyncio.sleep(self.settings.idle_s)
@@ -216,6 +229,36 @@ class IndexWorker:
         finally:
             self.state["working"] = False
             await client.post(f"/work/leases/{lid}/release")
+
+    async def _ocr_pages(self, client: httpx.AsyncClient, lease: dict[str, Any]) -> None:
+        """Read leased pages one at a time, sending each as it is done; hand back the rest on a stop."""
+        lid, pages = lease["lease_id"], lease["pages"]
+        t, sent = time.time(), 0
+        self.state.update(working=True, last_lease=lid)
+        try:
+            for p in pages:
+                if not await self._may_work():
+                    log.info("ocr lease %s: stopping, %s; handing back the rest", lid[:8], self.state["reason"])
+                    break
+                img = await client.get(p["image"], timeout=httpx.Timeout(300.0, connect=10.0))
+                if img.status_code != 200:
+                    item: dict[str, Any] = {"run_id": p["run_id"], "sheet": p["sheet"],
+                                            "error": f"page image: {img.status_code} {img.text[:200]}"}
+                else:
+                    try:
+                        page = await self.ocr.read(p["recognizer"], img.content)
+                        item = {"run_id": p["run_id"], "sheet": p["sheet"], "seconds": round(page.seconds, 2),
+                                "fragments": page.fragments, "prep": f"reader-svc render {p['dpi']}dpi"}
+                    except Exception as e:  # one bad page must not end the lease
+                        log.exception("ocr %s page %s", p["urn"], p["sheet"])
+                        item = {"run_id": p["run_id"], "sheet": p["sheet"], "error": f"{type(e).__name__}: {e}"}
+                r = await client.post(f"/work/ocr/{lid}/pages", json={"worker": self.settings.name, "pages": [item]})
+                r.raise_for_status()
+                sent += r.json()["accepted"]
+            log.info("ocr lease %s: %d/%d pages, %.1fs", lid[:8], sent, len(pages), time.time() - t)
+        finally:
+            self.state["working"] = False
+            await client.post(f"/work/ocr/{lid}/release")
 
     async def _texts(self, client: httpx.AsyncClient, lease: dict[str, Any]) -> None:
         lid, texts = lease["lease_id"], lease["texts"]

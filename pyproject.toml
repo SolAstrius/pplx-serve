@@ -30,6 +30,12 @@ Source = "https://src.astrius.ink/pplx-serve"
 [project.scripts]
 pplx-serve = "pplx_serve.app:main"
 
+[project.optional-dependencies]
+ocr = [
+    "kraken>=7.3",
+    "mlx-vlm>=0.8.5",
+]
+
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
@@ -81,3 +87,8 @@ reportPrivateUsage = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.uv]
+# kraken 7.3 pins safetensors <0.8 and mlx-vlm's transformers needs >=0.8; kraken only reads files
+# through safetensors' stable API, verified with the CLLG model.
+override-dependencies = ["safetensors>=0.8"]
