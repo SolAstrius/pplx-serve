@@ -25,6 +25,7 @@ from tokenizers import Tokenizer
 
 from . import egyptian
 from .adapters import Adapter, Module, load_all
+from .batching import plan_batches
 from .pplx_mlx.model import Encoder
 from .pplx_mlx.processor import Processor
 from .stopwords import STOP
@@ -84,6 +85,7 @@ class Models:
         context_model: str,
         doc_cache: int,
         late_batch_tokens: int,
+        context_batch_tokens: int = 4096,
     ) -> None:
         t = time.time()
         self.context_model = context_model
@@ -100,6 +102,7 @@ class Models:
         self.doc_cache: dict[str, Matrix] = {}
         self.doc_cache_size = doc_cache
         self.late_batch_tokens = late_batch_tokens
+        self.context_batch_tokens = context_batch_tokens
         log.info("models loaded in %.1fs", time.time() - t)
 
     @property
@@ -141,9 +144,15 @@ class Models:
             out: list[list[int]] = [[] for _ in texts]
             for model in dict.fromkeys(models):
                 mine = [i for i, x in enumerate(models) if x == model]
+                # the encoder is fastest at a few thousand padded tokens per batch, whatever the texts'
+                # length (32 short texts, 2-4 long ones), so batches are planned by tokens, not by count
+                lengths = self.text_lengths([[texts[i]] for i in mine])
                 with self._weights(model):
-                    for i, row in zip(mine, encode([[texts[i]] for i in mine]), strict=True):
-                        out[i] = np.asarray(row[0]).astype(int).tolist()
+                    for group in plan_batches(lengths, self.context_batch_tokens):
+                        idx = [mine[k] for k in group]
+                        rows = encode([[texts[i]] for i in idx], batch_size=len(idx))
+                        for i, row in zip(idx, rows, strict=True):
+                            out[i] = np.asarray(row[0]).astype(int).tolist()
             span.set_attribute("pplx.adapted", sum(m is not None for m in models))
             return out
 

@@ -47,6 +47,7 @@ class Runtime:
             context_model=s.context_model,
             doc_cache=s.doc_cache,
             late_batch_tokens=s.late_batch_tokens,
+            context_batch_tokens=s.context_batch_tokens,
         )
 
     def load(self) -> Models:

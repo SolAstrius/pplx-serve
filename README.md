@@ -128,6 +128,7 @@ on AC the worker works whenever it is enabled; on battery only with `on_battery`
 | `PPLX_MAX_WINDOWS` | 256 | largest `/documents` request |
 | `PPLX_DOC_CACHE` | 4000 | passages whose token vectors are kept (~65 KB each) |
 | `PPLX_DOC_BATCH_TOKENS` | 16384 | padded tokens per context-model turn |
+| `PPLX_CONTEXT_BATCH_TOKENS` | 4096 | padded tokens per GPU batch of texts within a turn |
 | `PPLX_BATCH_TOKENS` | 8192 | padded tokens per late-model batch |
 | `PPLX_RERANK_TURN`, `PPLX_TURN_CHARS` | 50, 30000 | passages and characters encoded per rerank turn |
 | `PPLX_OPENAI_MAX_TOKENS`, `PPLX_OPENAI_MAX_INPUTS` | 8192, 2048 | limits of `/v1/embeddings` |

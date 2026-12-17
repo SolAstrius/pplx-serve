@@ -50,7 +50,8 @@ class Settings:
     max_passages: int = 512  # largest rerank request
     doc_cache: int = 4000  # passages whose late token vectors are kept, ~65 KB each
     late_batch_tokens: int = 8192  # padded tokens per late-model batch
-    doc_batch_tokens: int = 16384  # padded tokens per context-model batch
+    doc_batch_tokens: int = 16384  # padded tokens per context-model turn
+    context_batch_tokens: int = 4096  # padded tokens per GPU batch of texts within a turn (M1 Max peak)
     max_windows: int = 256  # largest /documents request
     rerank_turn: int = 50  # passages encoded per GPU turn of a rerank
     turn_chars: int = 30000  # and their text: a turn cannot be interrupted
@@ -99,6 +100,7 @@ class Settings:
             doc_cache=num("PPLX_DOC_CACHE", d.doc_cache),
             late_batch_tokens=num("PPLX_BATCH_TOKENS", d.late_batch_tokens),
             doc_batch_tokens=num("PPLX_DOC_BATCH_TOKENS", d.doc_batch_tokens),
+            context_batch_tokens=num("PPLX_CONTEXT_BATCH_TOKENS", d.context_batch_tokens),
             max_windows=num("PPLX_MAX_WINDOWS", d.max_windows),
             rerank_turn=num("PPLX_RERANK_TURN", d.rerank_turn),
             turn_chars=num("PPLX_TURN_CHARS", d.turn_chars),
