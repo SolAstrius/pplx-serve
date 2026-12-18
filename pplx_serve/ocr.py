@@ -18,6 +18,11 @@
 
 A fragment: {"frag", "kind", "text", "box": [x0, y0, x1, y1] (0..1 from the top left), "script", "confidence",
 "extra"}. Regions with pictures (image, chart, seal) are kept with no text, so a page of figures shows as one.
+
+The size of a page image is judged by its text, not by its dpi: a PDF of scans often declares a page size that
+is not the paper's, so the same dpi gives one book 30 pixels between lines and another 11, and at 11 the model
+reads fluently and wrongly. `line_pitch` measures the distance between lines in the regions of body text; when
+it is under MIN_PITCH the page is fetched again at the dpi that brings it to TARGET_PITCH.
 Needs the `ocr` extra (mlx-vlm, kraken).
 """
 
@@ -26,15 +31,18 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import re
 import tempfile
 import time
 import unicodedata
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from .gpu import BULK, GpuQueue
@@ -50,6 +58,14 @@ PICTURES = {"image", "seal", "chart"}
 PROMPT = {"table": "Table Recognition:", "formula": "Formula Recognition:"}
 TEXTY = {"text", "paragraph_title", "doc_title", "footnote", "reference_content", "abstract", "content",
          "figure_title", "aside_text", "header", "vision_footnote", "algorithm", "reference"}
+# Regions of running text, where the distance between lines says how large the page was rendered.
+BODY = {"text", "reference", "reference_content", "footnote", "abstract", "content", "algorithm"}
+# Pixels between text lines. Measured on a two-page scan of a Russian handbook: at 11 the reading invents
+# names, at 14 it slips in a few, from 21 up it is right.
+MIN_PITCH, TARGET_PITCH = 18.0, 26.0
+MAX_DPI, DPI_STEP = 600, 50
+# A region is cut a little wider than the layout model drew it, by this share of the page at most.
+PAD = 0.006
 
 
 def script_of(text: str) -> str:
@@ -95,6 +111,89 @@ def prune(regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         keep.append(r)
     return sorted(keep, key=lambda r: r["reading_order"])
+
+
+def _region_pitch(gray: Any) -> tuple[int, float] | None:
+    """Distance between lines in one block of text: the first strong peak of the autocorrelation of its
+    row darkness. Returns (pixels, strength 0..1), or None for a single line or a block with no rhythm."""
+    n = gray.shape[0]
+    if n < 24 or gray.shape[1] < 40:
+        return None
+    ink = (255.0 - gray).mean(axis=1)
+    p = ink - ink.mean()
+    ac = np.correlate(p, p, "full")[n - 1:]
+    if ac[0] <= 0:
+        return None
+    ac = ac / ac[0]
+    top = min(n // 2, 240)
+    k = 2
+    while k + 1 < top and ac[k + 1] <= ac[k]:
+        k += 1
+    if k + 2 >= top:
+        return None
+    best = float(ac[k:top].max())
+    if best < 0.2:
+        return None
+    for j in range(k + 1, top - 1):
+        if ac[j] >= ac[j - 1] and ac[j] >= ac[j + 1] and ac[j] >= 0.6 * best:
+            return j, float(ac[j])
+    return None
+
+
+def line_pitch(im: Image.Image, regions: list[dict[str, Any]]) -> float | None:
+    """Pixels between text lines on this page image: the median over its regions of body text, each weighted
+    by its height. None when the page has no block of several lines."""
+    gray = np.asarray(im.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    est: list[tuple[int, int]] = []
+    for r in regions:
+        if r["label"] not in BODY:
+            continue
+        y0, x0, y1, x1 = (v / 1000 for v in r["bbox"])
+        got = _region_pitch(gray[round(y0 * h):round(y1 * h), round(x0 * w):round(x1 * w)])
+        if got:
+            est.append((got[0], round((y1 - y0) * h)))
+    if not est:
+        return None
+    est.sort()
+    total, acc = sum(e[1] for e in est), 0
+    for pitch, weight in est:
+        acc += weight
+        if acc * 2 >= total:
+            return float(pitch)
+    return float(est[-1][0])
+
+
+def dpi_for(pitch: float | None, dpi: int | None) -> int | None:
+    """The dpi to fetch the page at again, or None when this image will do."""
+    if not pitch or not dpi or pitch >= MIN_PITCH or dpi >= MAX_DPI:
+        return None
+    want = min(MAX_DPI, math.ceil(dpi * TARGET_PITCH / pitch / DPI_STEP) * DPI_STEP)
+    return want if want > dpi else None
+
+
+def padded(regions: list[dict[str, Any]], i: int, pitch_y: float | None) -> list[float]:
+    """Region i's box [x0, y0, x1, y1] (0..1) with a margin that stops halfway to the next region on each
+    side. A fixed margin reaches into the neighbouring paragraph when the page is large, and its last line
+    is then read twice, the second time from half its height."""
+    y0, x0, y1, x1 = (v / 1000 for v in regions[i]["bbox"])
+    top = bottom = min(PAD, 0.3 * pitch_y) if pitch_y else PAD
+    left = right = PAD
+    for j, k in enumerate(regions):
+        if j == i:
+            continue
+        ky0, kx0, ky1, kx1 = (v / 1000 for v in k["bbox"])
+        if min(x1, kx1) - max(x0, kx0) > 0:          # shares a column: above or below
+            if (ky0 + ky1) / 2 > (y0 + y1) / 2:
+                bottom = min(bottom, max(0.0, ky0 - y1) / 2)
+            else:
+                top = min(top, max(0.0, y0 - ky1) / 2)
+        if min(y1, ky1) - max(y0, ky0) > 0:          # shares a row: left or right
+            if (kx0 + kx1) / 2 > (x0 + x1) / 2:
+                right = min(right, max(0.0, kx0 - x1) / 2)
+            else:
+                left = min(left, max(0.0, x0 - kx1) / 2)
+    return [max(0.0, x0 - left), max(0.0, y0 - top), min(1.0, x1 + right), min(1.0, y1 + bottom)]
 
 
 # --------------------------------------------------------------------------- Greek clean-up
@@ -168,6 +267,8 @@ class Page:
     image: Image.Image
     fragments: list[dict[str, Any]]
     seconds: float
+    dpi: int | None = None       # what the image read was rendered at, when the caller said
+    pitch: float | None = None   # pixels between its text lines
 
 
 class Recognizers:
@@ -183,15 +284,28 @@ class Recognizers:
     def names(self) -> list[str]:
         return list(self.offered)
 
-    async def read(self, recognizer: str, png: bytes) -> Page:
+    async def read(self, recognizer: str, png: bytes, *, dpi: int | None = None,
+                   refetch: Callable[[int], Awaitable[bytes]] | None = None) -> Page:
+        """Read one page image. `dpi` is what `png` was rendered at; with `refetch` (dpi -> image bytes) a page
+        whose lines are too close together is fetched once more, larger, before it is read."""
+        if recognizer != PADDLE and not recognizer.endswith("+" + KRAKEN_GREEK):
+            raise ValueError(f"unknown recognizer {recognizer!r}")
         t = time.time()
         im = Image.open(io.BytesIO(png)).convert("RGB")
-        frags = await self.gpu.run(self._paddle_page, im, priority=BULK)
+        regions = await self.gpu.run(self._layout, im, priority=BULK)
+        pitch = line_pitch(im, regions)
+        want = dpi_for(pitch, dpi) if refetch else None
+        if want:
+            larger = Image.open(io.BytesIO(await refetch(want))).convert("RGB")
+            if larger.width > im.width * 1.05:  # a coordinator that ignores the dpi sends the same image
+                log.info("ocr: lines %.0f px apart at %s dpi, read at %d dpi", pitch, dpi, want)
+                im, dpi = larger, want
+                regions = await self.gpu.run(self._layout, im, priority=BULK)
+                pitch = line_pitch(im, regions)
+        frags = await self.gpu.run(self._read_regions, im, regions, pitch, priority=BULK)
         if recognizer.endswith("+" + KRAKEN_GREEK):
             frags = await asyncio.get_running_loop().run_in_executor(self._kraken_pool, self._kraken_greek, im, frags)
-        elif recognizer != PADDLE:
-            raise ValueError(f"unknown recognizer {recognizer!r}")
-        return Page(im, frags, time.time() - t)
+        return Page(im, frags, time.time() - t, dpi=dpi, pitch=pitch)
 
     # -- PaddleOCR-VL with layout, on the GPU thread
 
@@ -209,18 +323,21 @@ class Recognizers:
                      PADDLE_REVISION[:12])
         return self._paddle
 
-    def _paddle_page(self, im: Image.Image) -> list[dict[str, Any]]:
+    def _layout(self, im: Image.Image) -> list[dict[str, Any]]:
+        """The regions of the page in reading order (PP-DocLayoutV3)."""
+        return prune(self._load_paddle()[0].detect(im, conf=0.4))
+
+    def _read_regions(self, im: Image.Image, regions: list[dict[str, Any]],
+                      pitch: float | None) -> list[dict[str, Any]]:
         from mlx_vlm import generate
         from mlx_vlm.prompt_utils import apply_chat_template
 
-        layout, model, processor, config = self._load_paddle()
+        _, model, processor, config = self._load_paddle()
         w, h = im.size
         tmp = Path(tempfile.mkdtemp(prefix="pplx-ocr-"))
         frags: list[dict[str, Any]] = []
-        for i, r in enumerate(prune(layout.detect(im, conf=0.4))):
-            y0, x0, y1, x1 = (v / 1000 for v in r["bbox"])
-            pad = 0.006
-            box = [max(0.0, x0 - pad), max(0.0, y0 - pad), min(1.0, x1 + pad), min(1.0, y1 + pad)]
+        for i, r in enumerate(regions):
+            box = padded(regions, i, pitch / h if pitch else None)
             f: dict[str, Any] = {"frag": i, "kind": r["label"], "box": [round(v, 4) for v in box], "text": "",
                                  "extra": {"layout_score": r["score"]}}
             if r["label"] not in PICTURES:
@@ -292,4 +409,5 @@ class Recognizers:
         return frags
 
 
-__all__ = ["KRAKEN_GREEK", "PADDLE", "Page", "Recognizers", "greek_clean", "prune", "script_of"]
+__all__ = ["KRAKEN_GREEK", "PADDLE", "Page", "Recognizers", "dpi_for", "greek_clean", "line_pitch", "padded",
+           "prune", "script_of"]

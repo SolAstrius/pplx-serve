@@ -245,10 +245,18 @@ class IndexWorker:
                     item: dict[str, Any] = {"run_id": p["run_id"], "sheet": p["sheet"],
                                             "error": f"page image: {img.status_code} {img.text[:200]}"}
                 else:
+                    async def larger(dpi: int, url: str = p["image"]) -> bytes:
+                        r = await client.get(url, params={"dpi": dpi}, timeout=httpx.Timeout(300.0, connect=10.0))
+                        r.raise_for_status()
+                        return r.content
+
                     try:
-                        page = await self.ocr.read(p["recognizer"], img.content)
+                        page = await self.ocr.read(p["recognizer"], img.content, dpi=p.get("dpi"), refetch=larger)
+                        used = page.dpi or p["dpi"]
+                        prep = f"reader-svc render {used}dpi" + (
+                            f", lines {page.pitch:.0f}px apart" if page.pitch else "")
                         item = {"run_id": p["run_id"], "sheet": p["sheet"], "seconds": round(page.seconds, 2),
-                                "fragments": page.fragments, "prep": f"reader-svc render {p['dpi']}dpi"}
+                                "fragments": page.fragments, "dpi": used, "prep": prep}
                     except Exception as e:  # one bad page must not end the lease
                         log.exception("ocr %s page %s", p["urn"], p["sheet"])
                         item = {"run_id": p["run_id"], "sheet": p["sheet"], "error": f"{type(e).__name__}: {e}"}
