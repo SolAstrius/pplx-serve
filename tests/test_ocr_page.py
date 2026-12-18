@@ -65,3 +65,9 @@ def test_margin_is_a_fraction_of_the_line_on_a_large_page() -> None:
     regions = [{"label": "text", "bbox": [100, 100, 200, 450]}]
     _, y0, _, y1 = padded(regions, 0, 0.01)   # lines 1% of the page apart
     assert abs((0.1 - y0) - 0.003) < 1e-9 and abs((y1 - 0.2) - 0.003) < 1e-9
+
+
+def test_a_page_without_text_blocks_is_sized_by_the_book() -> None:
+    # a book whose pages are 66 lines tall: a caption-only page 724 px tall has lines 11 px apart
+    assert dpi_for(724 / 66, 200) == 500
+    assert dpi_for(1928 / 66, 400) is None

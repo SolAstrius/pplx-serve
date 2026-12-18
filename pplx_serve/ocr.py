@@ -22,7 +22,9 @@ A fragment: {"frag", "kind", "text", "box": [x0, y0, x1, y1] (0..1 from the top 
 The size of a page image is judged by its text, not by its dpi: a PDF of scans often declares a page size that
 is not the paper's, so the same dpi gives one book 30 pixels between lines and another 11, and at 11 the model
 reads fluently and wrongly. `line_pitch` measures the distance between lines in the regions of body text; when
-it is under MIN_PITCH the page is fetched again at the dpi that brings it to TARGET_PITCH.
+it is under MIN_PITCH the page is fetched again at the dpi that brings it to TARGET_PITCH. A page with no such
+region (captions, a table) is sized from the book instead: the coordinator says how many lines tall the
+book's pages are, from the pages already read.
 Needs the `ocr` extra (mlx-vlm, kraken).
 """
 
@@ -268,7 +270,8 @@ class Page:
     fragments: list[dict[str, Any]]
     seconds: float
     dpi: int | None = None       # what the image read was rendered at, when the caller said
-    pitch: float | None = None   # pixels between its text lines
+    pitch: float | None = None   # pixels between its text lines, where the page has a block of text to measure
+    sized_by: str = ""           # "book" when the size came from the book's other pages
 
 
 class Recognizers:
@@ -285,27 +288,35 @@ class Recognizers:
         return list(self.offered)
 
     async def read(self, recognizer: str, png: bytes, *, dpi: int | None = None,
-                   refetch: Callable[[int], Awaitable[bytes]] | None = None) -> Page:
+                   refetch: Callable[[int], Awaitable[bytes]] | None = None,
+                   lines_high: float | None = None) -> Page:
         """Read one page image. `dpi` is what `png` was rendered at; with `refetch` (dpi -> image bytes) a page
-        whose lines are too close together is fetched once more, larger, before it is read."""
+        whose lines are too close together is fetched once more, larger, before it is read. `lines_high` is
+        the height of this book's pages in text lines, for a page that has no block of text to measure."""
         if recognizer != PADDLE and not recognizer.endswith("+" + KRAKEN_GREEK):
             raise ValueError(f"unknown recognizer {recognizer!r}")
         t = time.time()
         im = Image.open(io.BytesIO(png)).convert("RGB")
         regions = await self.gpu.run(self._layout, im, priority=BULK)
         pitch = line_pitch(im, regions)
-        want = dpi_for(pitch, dpi) if refetch else None
+        sized_by = ""
+        if pitch is None and lines_high and lines_high > 0:
+            guess, sized_by = im.height / lines_high, "book"   # what the pitch would be if this page had text
+        else:
+            guess = pitch
+        want = dpi_for(guess, dpi) if refetch else None
         if want:
             larger = Image.open(io.BytesIO(await refetch(want))).convert("RGB")
             if larger.width > im.width * 1.05:  # a coordinator that ignores the dpi sends the same image
-                log.info("ocr: lines %.0f px apart at %s dpi, read at %d dpi", pitch, dpi, want)
+                log.info("ocr: lines %.0f px apart at %s dpi%s, read at %d dpi", guess, dpi,
+                         " (by the book's other pages)" if sized_by else "", want)
                 im, dpi = larger, want
                 regions = await self.gpu.run(self._layout, im, priority=BULK)
                 pitch = line_pitch(im, regions)
         frags = await self.gpu.run(self._read_regions, im, regions, pitch, priority=BULK)
         if recognizer.endswith("+" + KRAKEN_GREEK):
             frags = await asyncio.get_running_loop().run_in_executor(self._kraken_pool, self._kraken_greek, im, frags)
-        return Page(im, frags, time.time() - t, dpi=dpi, pitch=pitch)
+        return Page(im, frags, time.time() - t, dpi=dpi, pitch=pitch, sized_by=sized_by if want else "")
 
     # -- PaddleOCR-VL with layout, on the GPU thread
 

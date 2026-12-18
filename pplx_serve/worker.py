@@ -251,12 +251,15 @@ class IndexWorker:
                         return r.content
 
                     try:
-                        page = await self.ocr.read(p["recognizer"], img.content, dpi=p.get("dpi"), refetch=larger)
+                        page = await self.ocr.read(p["recognizer"], img.content, dpi=p.get("dpi"), refetch=larger,
+                                                   lines_high=p.get("lines_high"))
                         used = page.dpi or p["dpi"]
                         prep = f"reader-svc render {used}dpi" + (
-                            f", lines {page.pitch:.0f}px apart" if page.pitch else "")
+                            f", lines {page.pitch:.0f}px apart" if page.pitch else "") + (
+                            ", sized by the book's other pages" if page.sized_by == "book" else "")
                         item = {"run_id": p["run_id"], "sheet": p["sheet"], "seconds": round(page.seconds, 2),
-                                "fragments": page.fragments, "dpi": used, "prep": prep}
+                                "fragments": page.fragments, "dpi": used, "prep": prep,
+                                "height": page.image.height, "pitch": page.pitch}
                     except Exception as e:  # one bad page must not end the lease
                         log.exception("ocr %s page %s", p["urn"], p["sheet"])
                         item = {"run_id": p["run_id"], "sheet": p["sheet"], "error": f"{type(e).__name__}: {e}"}
